@@ -1,0 +1,9 @@
+[package]
+name = "dictation-server"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+parakeet-rs = "0.5"
+regex = "1"
+hound = "3"

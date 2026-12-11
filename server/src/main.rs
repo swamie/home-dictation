@@ -1,0 +1,206 @@
+//! Dictation server. Runs on the laptop, keeps the Parakeet model loaded and
+//! answers one clip at a time over plain TCP.
+//!
+//! Usage:
+//!   dictation-server <model_dir>                  listen on 0.0.0.0:7878
+//!   dictation-server <model_dir> --bench clip.wav transcribe a WAV and print timing
+//!
+//! Environment:
+//!   DICT_BIND      listen address, default 0.0.0.0:7878
+//!   DICT_TOKEN     shared secret the client must send (optional, recommended)
+//!   DICT_THREADS   CPU threads for inference, default 6
+//!   DICT_HOTWORDS  path to a text file, one name or term per line (optional)
+//!
+//! Wire format, all integers little endian:
+//!   request:  "DCT1" | u8 token_len | token | u32 sample_rate | u32 n_samples | i16 mono samples
+//!   response: u8 status (0 ok, 1 error) | u32 len | utf8 text
+
+mod filter;
+
+use parakeet_rs::{ExecutionConfig, ParakeetTDT, TimestampMode, Transcriber};
+use std::error::Error;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::time::{Duration, Instant};
+
+type Res<T> = Result<T, Box<dyn Error>>;
+
+/// Clips shorter than this are treated as an accidental tap.
+const MIN_SECONDS: f32 = 0.35;
+/// Clips quieter than this RMS (of full scale) are treated as silence.
+/// Both gates stop the model inventing text from nothing.
+const MIN_RMS: f32 = 0.004;
+/// Hard cap on one clip.
+const MAX_SECONDS: u32 = 180;
+
+fn main() -> Res<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some(model_dir) = args.first() else {
+        eprintln!("usage: dictation-server <model_dir> [--bench clip.wav]");
+        std::process::exit(2);
+    };
+
+    let threads = std::env::var("DICT_THREADS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(6);
+
+    let started = Instant::now();
+    let env = parakeet_rs::ort::init().build()?;
+    let config = ExecutionConfig::new()
+        .with_environment(env)
+        .with_intra_threads(threads);
+    let mut model = ParakeetTDT::from_pretrained(model_dir, Some(config))?;
+
+    if let Ok(path) = std::env::var("DICT_HOTWORDS") {
+        let raw = std::fs::read_to_string(&path)?;
+        let words: Vec<&str> = raw.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        if !words.is_empty() {
+            model.set_hotwords(&words, 1.0);
+            eprintln!("loaded {} hotwords from {path}", words.len());
+        }
+    }
+    eprintln!("model loaded in {:.1?} ({threads} threads)", started.elapsed());
+
+    if args.get(1).map(String::as_str) == Some("--bench") {
+        let wav = args.get(2).ok_or("--bench needs a WAV path")?;
+        return bench(&mut model, wav);
+    }
+
+    let bind = std::env::var("DICT_BIND").unwrap_or_else(|_| "0.0.0.0:7878".into());
+    let token = std::env::var("DICT_TOKEN").unwrap_or_default();
+    if token.is_empty() {
+        eprintln!("warning: DICT_TOKEN is not set, anyone on the LAN can use this server");
+    }
+    let listener = TcpListener::bind(&bind)?;
+    eprintln!("listening on {bind}");
+
+    for conn in listener.incoming() {
+        let mut stream = match conn {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("accept failed: {e}");
+                continue;
+            }
+        };
+        let peer = stream.peer_addr().map(|a| a.to_string()).unwrap_or_default();
+        let reply = match handle(&mut stream, &mut model, &token) {
+            Ok(text) => {
+                eprintln!("{peer}: {text:?}");
+                (0u8, text)
+            }
+            Err(e) => {
+                eprintln!("{peer}: error: {e}");
+                (1u8, e.to_string())
+            }
+        };
+        let _ = send_reply(&mut stream, reply.0, &reply.1);
+    }
+    Ok(())
+}
+
+fn send_reply(stream: &mut TcpStream, status: u8, text: &str) -> std::io::Result<()> {
+    let mut out = Vec::with_capacity(5 + text.len());
+    out.push(status);
+    out.extend_from_slice(&(text.len() as u32).to_le_bytes());
+    out.extend_from_slice(text.as_bytes());
+    stream.write_all(&out)
+}
+
+fn read_u32(stream: &mut TcpStream) -> std::io::Result<u32> {
+    let mut b = [0u8; 4];
+    stream.read_exact(&mut b)?;
+    Ok(u32::from_le_bytes(b))
+}
+
+fn handle(stream: &mut TcpStream, model: &mut ParakeetTDT, token: &str) -> Res<String> {
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_nodelay(true)?;
+
+    let mut magic = [0u8; 4];
+    stream.read_exact(&mut magic)?;
+    if &magic != b"DCT1" {
+        return Err("bad magic".into());
+    }
+
+    let mut len = [0u8; 1];
+    stream.read_exact(&mut len)?;
+    let mut got = vec![0u8; len[0] as usize];
+    stream.read_exact(&mut got)?;
+    if !constant_time_eq(&got, token.as_bytes()) {
+        return Err("bad token".into());
+    }
+
+    let sample_rate = read_u32(stream)?;
+    let n_samples = read_u32(stream)?;
+    if !(8_000..=192_000).contains(&sample_rate) {
+        return Err(format!("unsupported sample rate {sample_rate}").into());
+    }
+    if n_samples > sample_rate * MAX_SECONDS {
+        return Err("clip too long".into());
+    }
+
+    let mut raw = vec![0u8; n_samples as usize * 2];
+    stream.read_exact(&mut raw)?;
+    let samples: Vec<f32> = raw
+        .chunks_exact(2)
+        .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0)
+        .collect();
+
+    let started = Instant::now();
+    let seconds = samples.len() as f32 / sample_rate as f32;
+    let text = transcribe(model, samples, sample_rate)?;
+    eprintln!("{seconds:.1}s of audio in {:.0?}", started.elapsed());
+    Ok(text)
+}
+
+fn transcribe(model: &mut ParakeetTDT, samples: Vec<f32>, sample_rate: u32) -> Res<String> {
+    let seconds = samples.len() as f32 / sample_rate as f32;
+    if seconds < MIN_SECONDS {
+        return Ok(String::new());
+    }
+    let rms = (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt();
+    if rms < MIN_RMS {
+        return Ok(String::new());
+    }
+    let result = model.transcribe_samples(samples, sample_rate, 1, Some(TimestampMode::Sentences))?;
+    Ok(filter::strip_fillers(result.text.trim()))
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn bench(model: &mut ParakeetTDT, path: &str) -> Res<()> {
+    let mut reader = hound::WavReader::open(path)?;
+    let spec = reader.spec();
+    let interleaved: Vec<f32> = match spec.sample_format {
+        hound::SampleFormat::Float => reader.samples::<f32>().collect::<Result<_, _>>()?,
+        hound::SampleFormat::Int => {
+            let scale = (1i64 << (spec.bits_per_sample - 1)) as f32;
+            reader
+                .samples::<i32>()
+                .map(|s| s.map(|v| v as f32 / scale))
+                .collect::<Result<_, _>>()?
+        }
+    };
+    let ch = spec.channels.max(1) as usize;
+    let mono: Vec<f32> = interleaved
+        .chunks(ch)
+        .map(|f| f.iter().sum::<f32>() / f.len() as f32)
+        .collect();
+    let seconds = mono.len() as f32 / spec.sample_rate as f32;
+
+    // First run includes warm-up, so run twice and report both.
+    for run in 1..=2 {
+        let started = Instant::now();
+        let text = transcribe(model, mono.clone(), spec.sample_rate)?;
+        let took = started.elapsed();
+        println!(
+            "run {run}: {seconds:.1}s audio in {took:.0?} ({:.1}x real time)\n{text}",
+            seconds / took.as_secs_f32()
+        );
+    }
+    Ok(())
+}
