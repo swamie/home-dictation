@@ -16,6 +16,7 @@
 //!   response: u8 status (0 ok, 1 error) | u32 len | utf8 text
 
 mod filter;
+mod resample;
 
 use parakeet_rs::{ExecutionConfig, ParakeetTDT, TimestampMode, Transcriber};
 use std::error::Error;
@@ -151,20 +152,24 @@ fn handle(stream: &mut TcpStream, model: &mut ParakeetTDT, token: &str) -> Res<S
     let started = Instant::now();
     let seconds = samples.len() as f32 / sample_rate as f32;
     let text = transcribe(model, samples, sample_rate)?;
-    eprintln!("{seconds:.1}s of audio in {:.0?}", started.elapsed());
+    eprintln!("{seconds:.1}s of audio at {sample_rate} Hz in {:.0?}", started.elapsed());
     Ok(text)
 }
 
 fn transcribe(model: &mut ParakeetTDT, samples: Vec<f32>, sample_rate: u32) -> Res<String> {
     let seconds = samples.len() as f32 / sample_rate as f32;
     if seconds < MIN_SECONDS {
+        eprintln!("clip too short ({seconds:.2}s), ignored");
         return Ok(String::new());
     }
     let rms = (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt();
     if rms < MIN_RMS {
+        eprintln!("clip is silent (rms {rms:.4}), ignored. Check the mic on the gaming PC");
         return Ok(String::new());
     }
-    let result = model.transcribe_samples(samples, sample_rate, 1, Some(TimestampMode::Sentences))?;
+    // The model only accepts 16 kHz. Windows mics are usually 48 kHz.
+    let samples = resample::resample(&samples, sample_rate, 16_000);
+    let result = model.transcribe_samples(samples, 16_000, 1, Some(TimestampMode::Sentences))?;
     Ok(filter::strip_fillers(result.text.trim()))
 }
 

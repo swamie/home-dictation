@@ -8,16 +8,17 @@ use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use crate::overlay::{self, State};
+use crate::sound::{self, Chime};
 use windows_sys::Win32::Foundation::CloseHandle;
-use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows_sys::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
-    TranslateMessage, MB_ICONASTERISK, MB_ICONHAND, MB_OK, MSG,
+    TranslateMessage, MSG,
 };
 
 type Res<T> = Result<T, Box<dyn Error>>;
@@ -35,6 +36,8 @@ struct Config {
     hotkey: String,
     toggle: bool,
     clipboard_default: bool,
+    sounds: bool,
+    overlay: bool,
     clipboard_apps: Vec<String>,
     max_seconds: u32,
 }
@@ -46,14 +49,32 @@ fn exe_dir() -> PathBuf {
         .unwrap_or_default()
 }
 
-fn log(msg: &str) {
+/// Appends a line to dictation.log with a UTC time stamp.
+pub fn log(msg: &str) {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now);
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+        % 86_400;
+    let line = format!(
+        "{:02}:{:02}:{:02} UTC  {msg}",
+        secs / 3600,
+        secs / 60 % 60,
+        secs % 60
+    );
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(exe_dir().join("dictation.log"))
     {
-        let _ = writeln!(f, "{msg}");
+        let _ = writeln!(f, "{line}");
     }
+}
+
+fn on(v: &str) -> bool {
+    matches!(v.to_ascii_lowercase().as_str(), "on" | "yes" | "true" | "1")
 }
 
 fn load_config() -> Config {
@@ -63,6 +84,8 @@ fn load_config() -> Config {
         hotkey: "F13".into(),
         toggle: false,
         clipboard_default: false,
+        sounds: true,
+        overlay: true,
         clipboard_apps: vec![],
         max_seconds: 120,
     };
@@ -87,6 +110,8 @@ fn load_config() -> Config {
                     .filter(|s| !s.is_empty())
                     .collect()
             }
+            "sounds" => cfg.sounds = on(value),
+            "overlay" => cfg.overlay = on(value),
             "max_seconds" => cfg.max_seconds = value.parse().unwrap_or(120),
             _ => {}
         }
@@ -96,6 +121,23 @@ fn load_config() -> Config {
 
 pub fn run() {
     let cfg = load_config();
+    log(&format!(
+        "started v{}: server={} hotkey={} mode={} output={} sounds={} overlay={} clipboard_apps={:?}",
+        env!("CARGO_PKG_VERSION"),
+        cfg.server,
+        cfg.hotkey,
+        if cfg.toggle { "toggle" } else { "hold" },
+        if cfg.clipboard_default { "clipboard" } else { "type" },
+        cfg.sounds,
+        cfg.overlay,
+        cfg.clipboard_apps,
+    ));
+    sound::set_enabled(cfg.sounds);
+    if cfg.overlay {
+        if let Err(e) = overlay::create() {
+            log(&format!("overlay disabled: {e}"));
+        }
+    }
     let (tx, rx) = channel::<Cmd>();
     let toggle = cfg.toggle;
 
@@ -134,6 +176,7 @@ pub fn run() {
         _manager = Some(manager);
     }
 
+    log("hotkey ready");
     std::thread::spawn(move || worker(rx, cfg));
 
     // Blocks in the kernel until a message arrives. This is the idle state.
@@ -147,8 +190,8 @@ pub fn run() {
 }
 
 fn fail(msg: &str) {
-    log(msg);
-    unsafe { MessageBeep(MB_ICONHAND) };
+    log(&format!("ERROR {msg}"));
+    sound::play(Chime::Error);
 }
 
 struct Recording {
@@ -158,6 +201,12 @@ struct Recording {
 }
 
 fn worker(rx: Receiver<Cmd>, cfg: Config) {
+    // One-off check so the log says straight away if the laptop is down.
+    match connect(&cfg) {
+        Ok(_) => log(&format!("server {} reachable", cfg.server)),
+        Err(e) => log(&format!("WARNING server {} not reachable: {e}", cfg.server)),
+    }
+
     let mut recording: Option<(Recording, Instant)> = None;
     loop {
         // Idle: block forever. Recording: wake at the time limit so a
@@ -171,7 +220,10 @@ fn worker(rx: Receiver<Cmd>, cfg: Config) {
                 let limit = Duration::from_secs(cfg.max_seconds as u64);
                 match rx.recv_timeout(limit.saturating_sub(started.elapsed())) {
                     Ok(c) => c,
-                    Err(RecvTimeoutError::Timeout) => Cmd::Stop,
+                    Err(RecvTimeoutError::Timeout) => {
+                        log("time limit reached, stopping");
+                        Cmd::Stop
+                    }
                     Err(RecvTimeoutError::Disconnected) => return,
                 }
             }
@@ -186,24 +238,41 @@ fn worker(rx: Receiver<Cmd>, cfg: Config) {
         if start {
             match start_recording(cfg.max_seconds) {
                 Ok(r) => {
+                    log(&format!("recording at {} Hz", r.sample_rate));
                     recording = Some((r, Instant::now()));
-                    // In toggle mode there is no held key to tell you it is live.
-                    if cfg.toggle {
-                        unsafe { MessageBeep(MB_ICONASTERISK) };
-                    }
+                    sound::play(Chime::Start);
+                    overlay::show(State::Listening);
                 }
                 Err(e) => fail(&format!("mic: {e}")),
             }
             continue;
         }
 
-        let Some((rec, _)) = recording.take() else { continue };
+        let Some((rec, started)) = recording.take() else { continue };
         // Dropping the stream closes the microphone.
         drop(rec.stream);
+        overlay::set_level(0.0);
+        sound::play(Chime::Stop);
+        overlay::show(State::Working);
+
         let samples = std::mem::take(&mut *rec.samples.lock().unwrap());
-        match request(&cfg, rec.sample_rate, &samples) {
-            Ok(text) if text.is_empty() => {}
+        let peak = samples.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+        log(&format!(
+            "stopped after {:.1}s, {} samples, peak {:.0}%",
+            started.elapsed().as_secs_f32(),
+            samples.len(),
+            peak as f32 / 327.67
+        ));
+
+        let sent = Instant::now();
+        let result = request(&cfg, rec.sample_rate, &samples);
+        overlay::show(State::Hidden);
+        match result {
+            Ok(text) if text.is_empty() => {
+                log(&format!("server returned no text in {:.0?}", sent.elapsed()))
+            }
             Ok(text) => {
+                log(&format!("got {} chars in {:.0?}", text.chars().count(), sent.elapsed()));
                 if let Err(e) = deliver(&cfg, &text) {
                     fail(&format!("output: {e}"));
                 }
@@ -239,6 +308,7 @@ fn start_recording(max_seconds: u32) -> Res<Recording> {
             config,
             move |data: &[T], _: &cpal::InputCallbackInfo| {
                 let mut buf = sink.lock().unwrap();
+                let (mut sq, mut count) = (0.0f32, 0usize);
                 // Downmix to mono i16. The server does the resampling.
                 for frame in data.chunks(channels) {
                     if buf.len() >= cap {
@@ -246,7 +316,14 @@ fn start_recording(max_seconds: u32) -> Res<Recording> {
                     }
                     let sum: f32 = frame.iter().map(|s| f32::from_sample_(*s)).sum();
                     let mono = (sum / frame.len() as f32).clamp(-1.0, 1.0);
+                    sq += mono * mono;
+                    count += 1;
                     buf.push((mono * 32767.0) as i16);
+                }
+                if count > 0 {
+                    // Loudness for the overlay bars. Speech sits around 0.02 to 0.2 RMS.
+                    let rms = (sq / count as f32).sqrt();
+                    overlay::set_level((rms * 7.0).min(1.0).sqrt());
                 }
             },
             |e| log(&format!("stream: {e}")),
@@ -268,17 +345,21 @@ fn start_recording(max_seconds: u32) -> Res<Recording> {
     Ok(Recording { stream, samples, sample_rate })
 }
 
-/// Sends one clip and returns the cleaned text. Outbound connection only.
-fn request(cfg: &Config, sample_rate: u32, samples: &[i16]) -> Res<String> {
-    if cfg.token.len() > 255 {
-        return Err("token longer than 255 bytes".into());
-    }
+fn connect(cfg: &Config) -> Res<TcpStream> {
     let addr = cfg
         .server
         .to_socket_addrs()?
         .next()
         .ok_or("server address did not resolve")?;
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(1500))?;
+    Ok(TcpStream::connect_timeout(&addr, Duration::from_millis(1500))?)
+}
+
+/// Sends one clip and returns the cleaned text. Outbound connection only.
+fn request(cfg: &Config, sample_rate: u32, samples: &[i16]) -> Res<String> {
+    if cfg.token.len() > 255 {
+        return Err("token longer than 255 bytes".into());
+    }
+    let mut stream = connect(cfg)?;
     stream.set_nodelay(true)?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
@@ -310,19 +391,30 @@ fn request(cfg: &Config, sample_rate: u32, samples: &[i16]) -> Res<String> {
 }
 
 fn deliver(cfg: &Config, text: &str) -> Res<()> {
+    // Always on the clipboard, so the text is never lost.
+    let copied = match arboard::Clipboard::new().and_then(|mut c| c.set_text(text.to_owned())) {
+        Ok(()) => true,
+        Err(e) => {
+            log(&format!("clipboard: {e}"));
+            false
+        }
+    };
+
     let app = foreground_exe().unwrap_or_default().to_lowercase();
-    // If the focused app cannot be identified (elevated or protected process),
-    // fall back to the clipboard so nothing is ever typed into an unknown window.
-    let to_clipboard = cfg.clipboard_default
-        || app.is_empty()
-        || cfg.clipboard_apps.iter().any(|a| *a == app);
-    if to_clipboard {
-        arboard::Clipboard::new()?.set_text(text.to_owned())?;
-        // Short beep means the text is ready to paste.
-        unsafe { MessageBeep(MB_OK) };
+    // Games in clipboard_apps never get keystrokes. Neither does a window
+    // that cannot be identified (elevated or protected).
+    let clipboard_only =
+        cfg.clipboard_default || app.is_empty() || cfg.clipboard_apps.iter().any(|a| *a == app);
+
+    if clipboard_only {
+        if !copied {
+            return Err("could not copy to clipboard".into());
+        }
+        log(&format!("copied to clipboard (focused: {:?})", app));
+        sound::play(Chime::Ready);
     } else {
-        let mut enigo = Enigo::new(&Settings::default())?;
-        enigo.text(text)?;
+        Enigo::new(&Settings::default())?.text(text)?;
+        log(&format!("typed into {app} and copied"));
     }
     Ok(())
 }
