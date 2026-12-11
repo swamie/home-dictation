@@ -17,7 +17,7 @@ use windows_sys::Win32::UI::Input::{
     RAWINPUTHEADER, RIDEV_INPUTSINK, RID_INPUT, RIM_TYPEKEYBOARD,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, RegisterClassW, HWND_MESSAGE, WM_INPUT, WNDCLASSW,
+    CreateWindowExW, DefWindowProcW, RegisterClassW, WM_INPUT, WNDCLASSW, WS_POPUP,
 };
 
 /// A tap longer than this is treated as holding the modifier, not a tap.
@@ -86,12 +86,14 @@ pub fn install(make: u16, e0: bool, toggle: bool, tx: Sender<Cmd>) -> Result<(),
             0,
             class.as_ptr(),
             std::ptr::null(),
+            // A hidden top-level window, never shown. Message-only windows
+            // are not reliable targets for background raw input.
+            WS_POPUP,
             0,
             0,
             0,
             0,
-            0,
-            HWND_MESSAGE,
+            std::ptr::null_mut(),
             std::ptr::null_mut(),
             hinstance,
             std::ptr::null(),
@@ -162,10 +164,15 @@ fn on_key(make: u16, e0: bool, released: bool) {
         }
 
         let Some(down_at) = st.down_at.take() else { return };
+        let held = down_at.elapsed();
         if !st.toggle {
             let _ = st.tx.send(Cmd::Stop);
-        } else if !st.used_as_modifier && down_at.elapsed() <= TAP_MAX {
+        } else if st.used_as_modifier {
+            // Typing a capital: not a tap. Not logged, it happens constantly.
+        } else if held <= TAP_MAX {
             let _ = st.tx.send(Cmd::Toggle);
+        } else {
+            crate::app::log(&format!("key held {} ms, too long for a tap", held.as_millis()));
         }
     });
 }

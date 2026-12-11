@@ -10,7 +10,11 @@
 #[cfg(windows)]
 mod app;
 #[cfg(windows)]
+mod overlay;
+#[cfg(windows)]
 mod rawkey;
+#[cfg(windows)]
+mod sound;
 
 #[cfg(windows)]
 fn main() {

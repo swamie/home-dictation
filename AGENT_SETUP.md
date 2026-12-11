@@ -209,12 +209,15 @@ Edit `%LOCALAPPDATA%\Dictation\dictation.conf`:
 
 1. Check the laptop is reachable: `Test-NetConnection <laptop-ip> -Port 7878`
 2. Start `dictation-client.exe`. It has no window.
-3. Open Notepad, tap Right Shift (a sound plays), say a sentence with an
-   "um" in it, tap Right Shift again. The sentence should be typed without
-   the "um".
+3. Open Notepad, tap Right Shift (a chime plays and a small pill appears at
+   the bottom of the screen), say a sentence with an "um" in it, tap Right
+   Shift again. The sentence should be typed without the "um", and it should
+   also be on the clipboard.
 4. Type a capital letter using Right Shift. No sound should play and
    nothing should be recorded.
-5. If nothing appears, read `%LOCALAPPDATA%\Dictation\dictation.log`.
+5. If nothing appears, show the user the last 30 lines of
+   `%LOCALAPPDATA%\Dictation\dictation.log` and the laptop's
+   `journalctl --user -u dictation -n 30 --no-pager`. Every step is logged.
 6. Check idle cost in Task Manager: CPU should read 0% and memory should be
    a few MB. With a modifier hotkey the process wakes briefly on each
    keystroke, which should still read as 0%.

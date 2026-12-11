@@ -87,10 +87,15 @@ To start it with Windows, put a shortcut to the exe in `shell:startup`.
   it, because only a quick tap on its own counts.
 - Set `mode = hold` for hold to talk. Any key or combo can be the hotkey.
 - A recording stops and sends by itself after `max_seconds`.
-- Normal apps: the text is typed in.
-- Apps listed in `clipboard_apps` (Overwatch and Albion by default): the text
-  is only copied. You hear a short beep, then press Ctrl+V in chat yourself.
+- Tap: a chime plays and a small speaking pill appears at the bottom of the
+  screen (turn either off with `sounds` and `overlay`). Tap again: the pill
+  shows three dots while the laptop transcribes.
+- The text is always copied to the clipboard.
+- Normal apps: the text is also typed in.
+- Apps listed in `clipboard_apps` (Overwatch and Albion by default): copy
+  only. A short chime means it is ready, then press Ctrl+V in chat yourself.
   No keystrokes are injected into those games.
+- The pill shows over windowed and borderless games, not exclusive fullscreen.
 - If the focused app cannot be identified, it also falls back to clipboard.
 - Taps under 0.35 seconds and silent clips return nothing.
 - Fillers removed: um, uh, er, ah, hmm, mm, and a comma bounded "you know".
@@ -106,3 +111,22 @@ To start it with Windows, put a shortcut to the exe in `shell:startup`.
 - If a normal app runs as administrator, the client must also run as
   administrator to type into it.
 - If your first word gets clipped, tell me and the mic can be kept warm.
+
+## When it does nothing
+
+Every step is logged. On the gaming PC:
+
+```powershell
+Get-Content "$env:LOCALAPPDATA\Dictation\dictation.log" -Tail 30
+```
+
+On the laptop:
+
+```bash
+journalctl --user -u dictation -n 30 --no-pager
+```
+
+- No "recording at" line after a tap: the key is not being seen.
+- "recording" but the server log shows "silent": wrong microphone, check the
+  Windows default recording device.
+- An "ERROR server" line: read the server log for the reason.
