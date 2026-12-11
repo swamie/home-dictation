@@ -161,7 +161,8 @@ and restart the service.
 ## Gaming PC: client
 
 Target machine: Windows. The client must stay near zero load while idle, so
-do not add background polling, timers, tray icons or extra threads.
+do not add background polling, timers, tray icons, keyboard hooks or extra
+threads.
 
 ### 1. Rust
 
@@ -196,8 +197,11 @@ Edit `%LOCALAPPDATA%\Dictation\dictation.conf`:
 - `server`: the laptop IP and port, for example `192.168.1.50:7878`. Ask the
   user for the IP.
 - `token`: the value from the laptop. Ask the user for it.
-- `hotkey`: ask the user which key. It must not be bound in Overwatch or
-  Albion Online and must not be their voice chat key.
+- `hotkey` and `mode`: the user chose `RightShift` with `mode = toggle`
+  (tap to start, tap to stop). That is the default in the file. Lone
+  modifier hotkeys are read through Raw Input in `client/src/rawkey.rs` and
+  are not taken away from other apps. Confirm Right Shift is not bound in
+  Overwatch or Albion Online and is not their voice chat key.
 - `clipboard_apps`: confirm the exe names with the user from Task Manager
   while each game is running. The Albion name in the default file is a guess.
 
@@ -205,11 +209,15 @@ Edit `%LOCALAPPDATA%\Dictation\dictation.conf`:
 
 1. Check the laptop is reachable: `Test-NetConnection <laptop-ip> -Port 7878`
 2. Start `dictation-client.exe`. It has no window.
-3. Open Notepad, hold the hotkey, say a sentence with an "um" in it, release.
-   The sentence should be typed without the "um".
-4. If nothing appears, read `%LOCALAPPDATA%\Dictation\dictation.log`.
-5. Check idle cost in Task Manager: CPU should read 0% and memory should be
-   a few MB.
+3. Open Notepad, tap Right Shift (a sound plays), say a sentence with an
+   "um" in it, tap Right Shift again. The sentence should be typed without
+   the "um".
+4. Type a capital letter using Right Shift. No sound should play and
+   nothing should be recorded.
+5. If nothing appears, read `%LOCALAPPDATA%\Dictation\dictation.log`.
+6. Check idle cost in Task Manager: CPU should read 0% and memory should be
+   a few MB. With a modifier hotkey the process wakes briefly on each
+   keystroke, which should still read as 0%.
 
 Do not test by typing into a game. In the games listed in `clipboard_apps`
 the client only copies text to the clipboard and the user pastes it.

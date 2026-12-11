@@ -1,4 +1,4 @@
-//! Dictation client. Hold the hotkey, talk, release. The clip goes to the
+//! Dictation client. Hold the hotkey (or tap it in toggle mode), talk, release. The clip goes to the
 //! laptop and the text comes back.
 //!
 //! While idle this process is two blocked threads: no timers, no polling,
@@ -9,6 +9,8 @@
 
 #[cfg(windows)]
 mod app;
+#[cfg(windows)]
+mod rawkey;
 
 #[cfg(windows)]
 fn main() {

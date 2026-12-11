@@ -7,9 +7,9 @@ use std::error::Error;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows_sys::Win32::System::Threading::{
@@ -17,15 +17,23 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
-    TranslateMessage, MB_ICONHAND, MB_OK, MSG,
+    TranslateMessage, MB_ICONASTERISK, MB_ICONHAND, MB_OK, MSG,
 };
 
 type Res<T> = Result<T, Box<dyn Error>>;
+
+/// What the hotkey asks the worker to do.
+pub enum Cmd {
+    Start,
+    Stop,
+    Toggle,
+}
 
 struct Config {
     server: String,
     token: String,
     hotkey: String,
+    toggle: bool,
     clipboard_default: bool,
     clipboard_apps: Vec<String>,
     max_seconds: u32,
@@ -53,6 +61,7 @@ fn load_config() -> Config {
         server: "192.168.1.50:7878".into(),
         token: String::new(),
         hotkey: "F13".into(),
+        toggle: false,
         clipboard_default: false,
         clipboard_apps: vec![],
         max_seconds: 120,
@@ -69,6 +78,7 @@ fn load_config() -> Config {
             "server" => cfg.server = value.into(),
             "token" => cfg.token = value.into(),
             "hotkey" => cfg.hotkey = value.into(),
+            "mode" => cfg.toggle = value.eq_ignore_ascii_case("toggle"),
             "default_mode" => cfg.clipboard_default = value.eq_ignore_ascii_case("clipboard"),
             "clipboard_apps" => {
                 cfg.clipboard_apps = value
@@ -86,25 +96,44 @@ fn load_config() -> Config {
 
 pub fn run() {
     let cfg = load_config();
+    let (tx, rx) = channel::<Cmd>();
+    let toggle = cfg.toggle;
 
-    let manager = match GlobalHotKeyManager::new() {
-        Ok(m) => m,
-        Err(e) => return fail(&format!("hotkey manager: {e}")),
-    };
-    let hotkey: HotKey = match cfg.hotkey.parse() {
-        Ok(h) => h,
-        Err(e) => return fail(&format!("bad hotkey {:?}: {e}", cfg.hotkey)),
-    };
-    if let Err(e) = manager.register(hotkey) {
-        return fail(&format!("could not register {:?}: {e}", cfg.hotkey));
+    // Kept alive until the message loop ends.
+    let mut _manager: Option<GlobalHotKeyManager> = None;
+
+    if let Some((make, e0)) = crate::rawkey::parse(&cfg.hotkey) {
+        // A lone modifier such as RightShift. Observed through Raw Input,
+        // so the key still works normally everywhere.
+        if let Err(e) = crate::rawkey::install(make, e0, toggle, tx) {
+            return fail(&format!("hotkey {:?}: {e}", cfg.hotkey));
+        }
+    } else {
+        let manager = match GlobalHotKeyManager::new() {
+            Ok(m) => m,
+            Err(e) => return fail(&format!("hotkey manager: {e}")),
+        };
+        let hotkey: HotKey = match cfg.hotkey.parse() {
+            Ok(h) => h,
+            Err(e) => return fail(&format!("bad hotkey {:?}: {e}", cfg.hotkey)),
+        };
+        if let Err(e) = manager.register(hotkey) {
+            return fail(&format!("could not register {:?}: {e}", cfg.hotkey));
+        }
+        // The callback runs on this thread's message loop, so it only
+        // forwards the event. All real work happens on the worker thread.
+        GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
+            let cmd = match (toggle, e.state) {
+                (true, HotKeyState::Pressed) => Cmd::Toggle,
+                (true, HotKeyState::Released) => return,
+                (false, HotKeyState::Pressed) => Cmd::Start,
+                (false, HotKeyState::Released) => Cmd::Stop,
+            };
+            let _ = tx.send(cmd);
+        }));
+        _manager = Some(manager);
     }
 
-    // The hotkey callback runs on this thread's message loop, so it only
-    // forwards the event. All real work happens on the worker thread.
-    let (tx, rx) = channel::<HotKeyState>();
-    GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
-        let _ = tx.send(e.state);
-    }));
     std::thread::spawn(move || worker(rx, cfg));
 
     // Blocks in the kernel until a message arrives. This is the idle state.
@@ -115,7 +144,6 @@ pub fn run() {
             DispatchMessageW(&msg);
         }
     }
-    drop(manager);
 }
 
 fn fail(msg: &str) {
@@ -129,34 +157,59 @@ struct Recording {
     sample_rate: u32,
 }
 
-fn worker(rx: Receiver<HotKeyState>, cfg: Config) {
-    let mut recording: Option<Recording> = None;
-    while let Ok(state) = rx.recv() {
-        match state {
-            HotKeyState::Pressed => {
-                if recording.is_none() {
-                    match start_recording(cfg.max_seconds) {
-                        Ok(r) => recording = Some(r),
-                        Err(e) => fail(&format!("mic: {e}")),
-                    }
+fn worker(rx: Receiver<Cmd>, cfg: Config) {
+    let mut recording: Option<(Recording, Instant)> = None;
+    loop {
+        // Idle: block forever. Recording: wake at the time limit so a
+        // forgotten toggle cannot leave the microphone open.
+        let cmd = match &recording {
+            None => match rx.recv() {
+                Ok(c) => c,
+                Err(_) => return,
+            },
+            Some((_, started)) => {
+                let limit = Duration::from_secs(cfg.max_seconds as u64);
+                match rx.recv_timeout(limit.saturating_sub(started.elapsed())) {
+                    Ok(c) => c,
+                    Err(RecvTimeoutError::Timeout) => Cmd::Stop,
+                    Err(RecvTimeoutError::Disconnected) => return,
                 }
             }
-            HotKeyState::Released => {
-                let Some(rec) = recording.take() else { continue };
-                // Dropping the stream closes the microphone.
-                drop(rec.stream);
-                let samples = std::mem::take(&mut *rec.samples.lock().unwrap());
-                match request(&cfg, rec.sample_rate, &samples) {
-                    Ok(text) if text.is_empty() => {}
-                    Ok(text) => {
-                        if let Err(e) = deliver(&cfg, &text) {
-                            fail(&format!("output: {e}"));
-                        }
+        };
+
+        let start = match (&cmd, recording.is_some()) {
+            (Cmd::Start, false) | (Cmd::Toggle, false) => true,
+            (Cmd::Stop, true) | (Cmd::Toggle, true) => false,
+            _ => continue,
+        };
+
+        if start {
+            match start_recording(cfg.max_seconds) {
+                Ok(r) => {
+                    recording = Some((r, Instant::now()));
+                    // In toggle mode there is no held key to tell you it is live.
+                    if cfg.toggle {
+                        unsafe { MessageBeep(MB_ICONASTERISK) };
                     }
-                    // Audible error so a sleeping laptop never fails silently.
-                    Err(e) => fail(&format!("server {}: {e}", cfg.server)),
+                }
+                Err(e) => fail(&format!("mic: {e}")),
+            }
+            continue;
+        }
+
+        let Some((rec, _)) = recording.take() else { continue };
+        // Dropping the stream closes the microphone.
+        drop(rec.stream);
+        let samples = std::mem::take(&mut *rec.samples.lock().unwrap());
+        match request(&cfg, rec.sample_rate, &samples) {
+            Ok(text) if text.is_empty() => {}
+            Ok(text) => {
+                if let Err(e) = deliver(&cfg, &text) {
+                    fail(&format!("output: {e}"));
                 }
             }
+            // Audible error so a sleeping laptop never fails silently.
+            Err(e) => fail(&format!("server {}: {e}", cfg.server)),
         }
     }
 }

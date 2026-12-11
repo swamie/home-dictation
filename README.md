@@ -1,6 +1,6 @@
 # Home dictation
 
-Hold a key on the gaming PC, talk, release. The laptop transcribes and the
+Tap a key on the gaming PC, talk, tap again (or hold to talk). The laptop transcribes and the
 text is typed into the focused app, or copied to the clipboard for games.
 
 - `server/` runs on the Ubuntu laptop. Parakeet TDT on CPU, model kept loaded.
@@ -75,14 +75,18 @@ cargo build --release -p dictation-client
 
 Copy `target\release\dictation-client.exe` and `client\dictation.conf` into
 one folder. Edit `dictation.conf`: set `server` to the laptop's IP, set
-`token`, and pick a `hotkey`. Run the exe. It has no window. Errors go to
+`token`, and check `hotkey` and `mode`. Run the exe. It has no window. Errors go to
 `dictation.log` in the same folder, and you hear the Windows error sound.
 
 To start it with Windows, put a shortcut to the exe in `shell:startup`.
 
 ## How it behaves
 
-- Hold the key to record, release to send. Nothing runs between presses.
+- Default is Right Shift as a toggle: tap to start (you hear a sound), tap
+  again to stop and send. Typing capitals with Right Shift does not trigger
+  it, because only a quick tap on its own counts.
+- Set `mode = hold` for hold to talk. Any key or combo can be the hotkey.
+- A recording stops and sends by itself after `max_seconds`.
 - Normal apps: the text is typed in.
 - Apps listed in `clipboard_apps` (Overwatch and Albion by default): the text
   is only copied. You hear a short beep, then press Ctrl+V in chat yourself.
@@ -95,7 +99,8 @@ To start it with Windows, put a shortcut to the exe in `shell:startup`.
 ## Things to check on day one
 
 - The exe names in `clipboard_apps` match what Task Manager shows for your games.
-- The hotkey is not bound in either game and is not your voice chat key.
+- Right Shift is not bound to anything in either game. The tap still reaches
+  the game, and it must not be your voice chat key.
   While you hold it, Discord or game voice still hears you unless you use
   push to talk there.
 - If a normal app runs as administrator, the client must also run as
