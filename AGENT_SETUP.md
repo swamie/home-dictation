@@ -115,7 +115,7 @@ Install the server binary and a user service:
 
 ```bash
 mkdir -p ~/.local/bin ~/.config/systemd/user
-cp target/release/dictation-server ~/.local/bin/
+cp --remove-destination target/release/dictation-server ~/.local/bin/
 cat > ~/.config/systemd/user/dictation.service <<'UNIT'
 [Unit]
 Description=Dictation server
