@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-parakeet-rs = "0.5"
+# ponytail: rustls instead of native-tls so the build needs no libssl-dev/pkg-config.
+# Same features as parakeet-rs/ort defaults otherwise.
+parakeet-rs = { version = "0.5", default-features = false, features = ["cpu", "api-28"] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "tracing", "download-binaries", "tls-rustls", "copy-dylibs", "api-31"] }
 regex = "1"
 hound = "3"
