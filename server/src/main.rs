@@ -12,11 +12,18 @@
 //!   DICT_HOTWORDS  path to a text file, one name or term per line (optional)
 //!
 //! Wire format, all integers little endian:
-//!   request:  "DCT1" | u8 token_len | token | u32 sample_rate | u32 n_samples | i16 mono samples
-//!   response: u8 status (0 ok, 1 error) | u32 len | utf8 text
+//!   one-shot:  "DCT1" | u8 token_len | token | u32 sample_rate | u32 n_samples | i16 mono samples
+//!   streaming: "DCT2" | u8 token_len | token | u32 sample_rate
+//!              then frames of u32 n_samples | i16 mono samples, ended by a frame with n = 0
+//!   response:  u8 status (0 ok, 1 error) | u32 len | utf8 text
+//!
+//! Streaming lets long recordings be transcribed in pieces while the user is
+//! still talking, so only the last few seconds are left when they stop.
 
 mod filter;
 mod resample;
+mod proto;
+mod segment;
 
 use parakeet_rs::{ExecutionConfig, ParakeetTDT, TimestampMode, Transcriber};
 use std::error::Error;
@@ -109,9 +116,7 @@ fn send_reply(stream: &mut TcpStream, status: u8, text: &str) -> std::io::Result
 }
 
 fn read_u32(stream: &mut TcpStream) -> std::io::Result<u32> {
-    let mut b = [0u8; 4];
-    stream.read_exact(&mut b)?;
-    Ok(u32::from_le_bytes(b))
+    proto::read_u32(stream)
 }
 
 fn handle(stream: &mut TcpStream, model: &mut ParakeetTDT, token: &str) -> Res<String> {
@@ -121,9 +126,11 @@ fn handle(stream: &mut TcpStream, model: &mut ParakeetTDT, token: &str) -> Res<S
 
     let mut magic = [0u8; 4];
     stream.read_exact(&mut magic)?;
-    if &magic != b"DCT1" {
-        return Err("bad magic".into());
-    }
+    let streaming = match &magic {
+        b"DCT1" => false,
+        b"DCT2" => true,
+        _ => return Err("bad magic".into()),
+    };
 
     let mut len = [0u8; 1];
     stream.read_exact(&mut len)?;
@@ -134,26 +141,34 @@ fn handle(stream: &mut TcpStream, model: &mut ParakeetTDT, token: &str) -> Res<S
     }
 
     let sample_rate = read_u32(stream)?;
-    let n_samples = read_u32(stream)?;
     if !(8_000..=192_000).contains(&sample_rate) {
         return Err(format!("unsupported sample rate {sample_rate}").into());
     }
+    if streaming {
+        return handle_stream(stream, model, sample_rate);
+    }
+
+    let n_samples = read_u32(stream)?;
     if n_samples > sample_rate * MAX_SECONDS {
         return Err("clip too long".into());
     }
-
-    let mut raw = vec![0u8; n_samples as usize * 2];
-    stream.read_exact(&mut raw)?;
-    let samples: Vec<f32> = raw
-        .chunks_exact(2)
-        .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0)
-        .collect();
+    let samples = read_samples(stream, n_samples as usize)?;
 
     let started = Instant::now();
     let seconds = samples.len() as f32 / sample_rate as f32;
     let text = transcribe(model, samples, sample_rate)?;
     eprintln!("{seconds:.1}s of audio at {sample_rate} Hz in {:.0?}", started.elapsed());
-    Ok(text)
+    Ok(filter::strip_fillers(&text))
+}
+
+fn read_samples(stream: &mut TcpStream, n: usize) -> std::io::Result<Vec<f32>> {
+    proto::read_samples(stream, n)
+}
+
+fn handle_stream(stream: &mut TcpStream, model: &mut ParakeetTDT, rate: u32) -> Res<String> {
+    let mut run = |audio: Vec<f32>| transcribe(model, audio, rate).map_err(|e| e.to_string());
+    let text = proto::stream_pieces(stream, rate, MAX_SECONDS, &mut run)?;
+    Ok(filter::strip_fillers(&text))
 }
 
 fn transcribe(model: &mut ParakeetTDT, samples: Vec<f32>, sample_rate: u32) -> Res<String> {
@@ -170,7 +185,7 @@ fn transcribe(model: &mut ParakeetTDT, samples: Vec<f32>, sample_rate: u32) -> R
     // The model only accepts 16 kHz. Windows mics are usually 48 kHz.
     let samples = resample::resample(&samples, sample_rate, 16_000);
     let result = model.transcribe_samples(samples, 16_000, 1, Some(TimestampMode::Sentences))?;
-    Ok(filter::strip_fillers(result.text.trim()))
+    Ok(result.text.trim().to_string())
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -200,12 +215,28 @@ fn bench(model: &mut ParakeetTDT, path: &str) -> Res<()> {
     // First run includes warm-up, so run twice and report both.
     for run in 1..=2 {
         let started = Instant::now();
-        let text = transcribe(model, mono.clone(), spec.sample_rate)?;
+        let text = filter::strip_fillers(&transcribe(model, mono.clone(), spec.sample_rate)?);
         let took = started.elapsed();
         println!(
             "run {run}: {seconds:.1}s audio in {took:.0?} ({:.1}x real time)\n{text}",
             seconds / took.as_secs_f32()
         );
     }
+
+    // What streaming does: pieces are done while you talk, only the tail is
+    // left when you stop.
+    let mut pending = mono;
+    let mut n = 0;
+    while let Some(cut) = segment::find_cut(&pending, spec.sample_rate) {
+        let piece: Vec<f32> = pending.drain(..cut).collect();
+        transcribe(model, piece, spec.sample_rate)?;
+        n += 1;
+    }
+    let started = Instant::now();
+    transcribe(model, pending, spec.sample_rate)?;
+    println!(
+        "streamed: {n} piece(s) done while talking, wait after stop {:.0?}",
+        started.elapsed()
+    );
     Ok(())
 }

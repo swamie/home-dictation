@@ -7,14 +7,15 @@ use std::error::Error;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::overlay::{self, State};
 use crate::sound::{self, Chime};
-use windows_sys::Win32::Foundation::CloseHandle;
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
 use windows_sys::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    CreateMutexW, OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
@@ -42,7 +43,19 @@ struct Config {
     max_seconds: u32,
 }
 
-fn exe_dir() -> PathBuf {
+/// Type into the focused app (true) or only copy to the clipboard (false).
+/// Changed live from the tray menu.
+static TYPE_INTO_APPS: AtomicBool = AtomicBool::new(true);
+
+pub fn type_into_apps() -> bool {
+    TYPE_INTO_APPS.load(Ordering::Relaxed)
+}
+
+pub fn set_type_into_apps(on: bool) {
+    TYPE_INTO_APPS.store(on, Ordering::Relaxed);
+}
+
+pub fn exe_dir() -> PathBuf {
     std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
@@ -73,6 +86,68 @@ pub fn log(msg: &str) {
     }
 }
 
+pub fn config_path() -> PathBuf {
+    exe_dir().join("dictation.conf")
+}
+
+/// Writes one setting back to dictation.conf, keeping comments and order.
+pub fn save_setting(key: &str, value: &str) {
+    let path = config_path();
+    let raw = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut found = false;
+    let mut lines: Vec<String> = raw
+        .lines()
+        .map(|line| {
+            let t = line.trim_start();
+            let is_key = !t.starts_with('#')
+                && t.split_once('=').map(|(k, _)| k.trim() == key).unwrap_or(false);
+            if is_key && !found {
+                found = true;
+                format!("{key} = {value}")
+            } else {
+                line.to_string()
+            }
+        })
+        .collect();
+    if !found {
+        lines.push(format!("{key} = {value}"));
+    }
+    if let Err(e) = std::fs::write(&path, lines.join("\r\n") + "\r\n") {
+        log(&format!("could not save {key}: {e}"));
+    } else {
+        log(&format!("saved {key} = {value}"));
+    }
+}
+
+/// Starts a fresh copy of the client and exits this one.
+pub fn restart() -> ! {
+    log("restarting");
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(exe).current_dir(exe_dir()).spawn();
+    }
+    crate::tray::remove();
+    std::process::exit(0);
+}
+
+/// Only one client may run. A restart waits for the old one to exit.
+fn single_instance() -> bool {
+    let name: Vec<u16> = "Local\\home-dictation-client\0".encode_utf16().collect();
+    for _ in 0..50 {
+        unsafe {
+            let h = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+            if !h.is_null() && GetLastError() != ERROR_ALREADY_EXISTS {
+                // Held for the life of the process.
+                return true;
+            }
+            if !h.is_null() {
+                CloseHandle(h);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
 fn on(v: &str) -> bool {
     matches!(v.to_ascii_lowercase().as_str(), "on" | "yes" | "true" | "1")
 }
@@ -89,7 +164,7 @@ fn load_config() -> Config {
         clipboard_apps: vec![],
         max_seconds: 120,
     };
-    let raw = std::fs::read_to_string(exe_dir().join("dictation.conf")).unwrap_or_default();
+    let raw = std::fs::read_to_string(config_path()).unwrap_or_default();
     for line in raw.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -120,6 +195,10 @@ fn load_config() -> Config {
 }
 
 pub fn run() {
+    if !single_instance() {
+        log("another copy is already running, exiting");
+        return;
+    }
     let cfg = load_config();
     log(&format!(
         "started v{}: server={} hotkey={} mode={} output={} sounds={} overlay={} clipboard_apps={:?}",
@@ -133,10 +212,14 @@ pub fn run() {
         cfg.clipboard_apps,
     ));
     sound::set_enabled(cfg.sounds);
-    if cfg.overlay {
-        if let Err(e) = overlay::create() {
-            log(&format!("overlay disabled: {e}"));
-        }
+    set_type_into_apps(!cfg.clipboard_default);
+    // Always created so the tray can turn it on later. Hidden costs nothing.
+    overlay::set_enabled(cfg.overlay);
+    if let Err(e) = overlay::create() {
+        log(&format!("overlay unavailable: {e}"));
+    }
+    if let Err(e) = crate::tray::create(&cfg.hotkey, cfg.toggle) {
+        log(&format!("tray icon unavailable: {e}"));
     }
     let (tx, rx) = channel::<Cmd>();
     let toggle = cfg.toggle;
@@ -198,6 +281,9 @@ struct Recording {
     stream: cpal::Stream,
     samples: Arc<Mutex<Vec<i16>>>,
     sample_rate: u32,
+    /// Dropping or sending on this tells the streamer the clip is complete.
+    stop: Sender<()>,
+    streamer: std::thread::JoinHandle<Result<String, String>>,
 }
 
 fn worker(rx: Receiver<Cmd>, cfg: Config) {
@@ -236,12 +322,13 @@ fn worker(rx: Receiver<Cmd>, cfg: Config) {
         };
 
         if start {
-            match start_recording(cfg.max_seconds) {
+            match start_recording(&cfg) {
                 Ok(r) => {
                     log(&format!("recording at {} Hz", r.sample_rate));
                     recording = Some((r, Instant::now()));
                     sound::play(Chime::Start);
                     overlay::show(State::Listening);
+                    crate::tray::set_recording(true);
                 }
                 Err(e) => fail(&format!("mic: {e}")),
             }
@@ -249,13 +336,16 @@ fn worker(rx: Receiver<Cmd>, cfg: Config) {
         }
 
         let Some((rec, started)) = recording.take() else { continue };
-        // Dropping the stream closes the microphone.
+        // Dropping the stream closes the microphone, so every sample is in
+        // the buffer before the streamer is told to finish.
         drop(rec.stream);
         overlay::set_level(0.0);
         sound::play(Chime::Stop);
         overlay::show(State::Working);
+        crate::tray::set_recording(false);
+        let _ = rec.stop.send(());
 
-        let samples = std::mem::take(&mut *rec.samples.lock().unwrap());
+        let samples = rec.samples.lock().unwrap().clone();
         let peak = samples.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
         log(&format!(
             "stopped after {:.1}s, {} samples, peak {:.0}%",
@@ -265,7 +355,16 @@ fn worker(rx: Receiver<Cmd>, cfg: Config) {
         ));
 
         let sent = Instant::now();
-        let result = request(&cfg, rec.sample_rate, &samples);
+        // Most of the audio is already transcribed if streaming worked.
+        // If it failed, send the whole clip in one go instead.
+        let result = match rec.streamer.join() {
+            Ok(Ok(text)) => Ok(text),
+            Ok(Err(e)) => {
+                log(&format!("streaming failed ({e}), sending the whole clip"));
+                request(&cfg, rec.sample_rate, &samples)
+            }
+            Err(_) => request(&cfg, rec.sample_rate, &samples),
+        };
         overlay::show(State::Hidden);
         match result {
             Ok(text) if text.is_empty() => {
@@ -273,7 +372,7 @@ fn worker(rx: Receiver<Cmd>, cfg: Config) {
             }
             Ok(text) => {
                 log(&format!("got {} chars in {:.0?}", text.chars().count(), sent.elapsed()));
-                if let Err(e) = deliver(&cfg, &text) {
+                if let Err(e) = deliver(&cfg.clipboard_apps, &text) {
                     fail(&format!("output: {e}"));
                 }
             }
@@ -283,7 +382,8 @@ fn worker(rx: Receiver<Cmd>, cfg: Config) {
     }
 }
 
-fn start_recording(max_seconds: u32) -> Res<Recording> {
+fn start_recording(cfg: &Config) -> Res<Recording> {
+    let max_seconds = cfg.max_seconds;
     let device = cpal::default_host()
         .default_input_device()
         .ok_or("no default microphone")?;
@@ -342,39 +442,98 @@ fn start_recording(max_seconds: u32) -> Res<Recording> {
         other => return Err(format!("unsupported sample format {other}").into()),
     };
     stream.play()?;
-    Ok(Recording { stream, samples, sample_rate })
+
+    let (stop, stop_rx) = channel::<()>();
+    let (server, token, buf) = (cfg.server.clone(), cfg.token.clone(), samples.clone());
+    let streamer = std::thread::spawn(move || {
+        stream_clip(&server, &token, sample_rate, &buf, stop_rx).map_err(|e| e.to_string())
+    });
+    Ok(Recording { stream, samples, sample_rate, stop, streamer })
+}
+
+fn header(magic: &[u8; 4], token: &str, sample_rate: u32) -> Res<Vec<u8>> {
+    if token.len() > 255 {
+        return Err("token longer than 255 bytes".into());
+    }
+    let mut out = Vec::with_capacity(9 + token.len());
+    out.extend_from_slice(magic);
+    out.push(token.len() as u8);
+    out.extend_from_slice(token.as_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    Ok(out)
+}
+
+/// Sends audio to the server every 250 ms while recording, so it can
+/// transcribe long clips in pieces as they arrive. Runs only while
+/// recording. Returns the full text once the user stops.
+fn stream_clip(
+    server: &str,
+    token: &str,
+    sample_rate: u32,
+    samples: &Mutex<Vec<i16>>,
+    stop: Receiver<()>,
+) -> Res<String> {
+    let mut stream = connect_to(server)?;
+    stream.set_nodelay(true)?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_read_timeout(Some(Duration::from_secs(60)))?;
+    stream.write_all(&header(b"DCT2", token, sample_rate)?)?;
+
+    let mut sent = 0usize;
+    loop {
+        let done = !matches!(
+            stop.recv_timeout(Duration::from_millis(250)),
+            Err(RecvTimeoutError::Timeout)
+        );
+        let chunk: Vec<i16> = samples.lock().unwrap()[sent..].to_vec();
+        if !chunk.is_empty() {
+            sent += chunk.len();
+            let mut frame = Vec::with_capacity(4 + chunk.len() * 2);
+            frame.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+            for s in &chunk {
+                frame.extend_from_slice(&s.to_le_bytes());
+            }
+            stream.write_all(&frame)?;
+        }
+        if done {
+            stream.write_all(&0u32.to_le_bytes())?;
+            break;
+        }
+    }
+    read_reply(&mut stream)
 }
 
 fn connect(cfg: &Config) -> Res<TcpStream> {
-    let addr = cfg
-        .server
+    connect_to(&cfg.server)
+}
+
+fn connect_to(server: &str) -> Res<TcpStream> {
+    let addr = server
         .to_socket_addrs()?
         .next()
         .ok_or("server address did not resolve")?;
     Ok(TcpStream::connect_timeout(&addr, Duration::from_millis(1500))?)
 }
 
-/// Sends one clip and returns the cleaned text. Outbound connection only.
+/// Sends one whole clip and returns the cleaned text. Used when streaming
+/// fails. Outbound connection only.
 fn request(cfg: &Config, sample_rate: u32, samples: &[i16]) -> Res<String> {
-    if cfg.token.len() > 255 {
-        return Err("token longer than 255 bytes".into());
-    }
     let mut stream = connect(cfg)?;
     stream.set_nodelay(true)?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    stream.set_read_timeout(Some(Duration::from_secs(60)))?;
 
-    let mut out = Vec::with_capacity(16 + cfg.token.len() + samples.len() * 2);
-    out.extend_from_slice(b"DCT1");
-    out.push(cfg.token.len() as u8);
-    out.extend_from_slice(cfg.token.as_bytes());
-    out.extend_from_slice(&sample_rate.to_le_bytes());
+    let mut out = header(b"DCT1", &cfg.token, sample_rate)?;
+    out.reserve(4 + samples.len() * 2);
     out.extend_from_slice(&(samples.len() as u32).to_le_bytes());
     for s in samples {
         out.extend_from_slice(&s.to_le_bytes());
     }
     stream.write_all(&out)?;
+    read_reply(&mut stream)
+}
 
+fn read_reply(stream: &mut TcpStream) -> Res<String> {
     let mut head = [0u8; 5];
     stream.read_exact(&mut head)?;
     let len = u32::from_le_bytes([head[1], head[2], head[3], head[4]]) as usize;
@@ -390,7 +549,7 @@ fn request(cfg: &Config, sample_rate: u32, samples: &[i16]) -> Res<String> {
     Ok(text)
 }
 
-fn deliver(cfg: &Config, text: &str) -> Res<()> {
+fn deliver(clipboard_apps: &[String], text: &str) -> Res<()> {
     // Always on the clipboard, so the text is never lost.
     let copied = match arboard::Clipboard::new().and_then(|mut c| c.set_text(text.to_owned())) {
         Ok(()) => true,
@@ -404,7 +563,7 @@ fn deliver(cfg: &Config, text: &str) -> Res<()> {
     // Games in clipboard_apps never get keystrokes. Neither does a window
     // that cannot be identified (elevated or protected).
     let clipboard_only =
-        cfg.clipboard_default || app.is_empty() || cfg.clipboard_apps.iter().any(|a| *a == app);
+        !type_into_apps() || app.is_empty() || clipboard_apps.iter().any(|a| *a == app);
 
     if clipboard_only {
         if !copied {

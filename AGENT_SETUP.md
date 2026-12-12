@@ -188,6 +188,9 @@ cargo build --release -p dictation-client
 ```powershell
 $dir = "$env:LOCALAPPDATA\Dictation"
 New-Item -ItemType Directory -Force $dir | Out-Null
+# A running client locks the exe. Stop it first (or use Quit in its tray menu).
+Stop-Process -Name dictation-client -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 500
 Copy-Item target\release\dictation-client.exe $dir
 if (-not (Test-Path "$dir\dictation.conf")) { Copy-Item client\dictation.conf $dir }
 ```
@@ -208,7 +211,8 @@ Edit `%LOCALAPPDATA%\Dictation\dictation.conf`:
 ### 4. Test
 
 1. Check the laptop is reachable: `Test-NetConnection <laptop-ip> -Port 7878`
-2. Start `dictation-client.exe`. It has no window.
+2. Start `dictation-client.exe`. It has no window, only a microphone icon in
+   the system tray (it may be under the ^ arrow). Right click it for settings.
 3. Open Notepad, tap Right Shift (a chime plays and a small pill appears at
    the bottom of the screen), say a sentence with an "um" in it, tap Right
    Shift again. The sentence should be typed without the "um", and it should
