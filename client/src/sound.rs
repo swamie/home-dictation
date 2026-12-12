@@ -12,6 +12,10 @@ pub fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::Relaxed);
 }
 
+pub fn enabled() -> bool {
+    ENABLED.load(Ordering::Relaxed)
+}
+
 #[derive(Clone, Copy)]
 pub enum Chime {
     /// Recording started.

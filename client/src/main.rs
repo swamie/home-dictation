@@ -15,6 +15,8 @@ mod overlay;
 mod rawkey;
 #[cfg(windows)]
 mod sound;
+#[cfg(windows)]
+mod tray;
 
 #[cfg(windows)]
 fn main() {

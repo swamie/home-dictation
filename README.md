@@ -75,13 +75,20 @@ cargo build --release -p dictation-client
 
 Copy `target\release\dictation-client.exe` and `client\dictation.conf` into
 one folder. Edit `dictation.conf`: set `server` to the laptop's IP, set
-`token`, and check `hotkey` and `mode`. Run the exe. It has no window. Errors go to
+`token`, and check `hotkey` and `mode`. Run the exe. It has no window, just a microphone icon in the system tray. Errors go to
 `dictation.log` in the same folder, and you hear the Windows error sound.
 
 To start it with Windows, put a shortcut to the exe in `shell:startup`.
 
 ## How it behaves
 
+- A microphone icon sits in the system tray and turns red while recording.
+  Click it for settings: overlay, chimes, typing or clipboard only, toggle or
+  hold, edit all settings, open the log, restart, quit. Changes are saved to
+  `dictation.conf`.
+- Audio streams to the laptop while you talk. Long dictations are
+  transcribed in pieces at natural pauses, so when you stop only the last
+  few seconds are left to process.
 - Default is Right Shift as a toggle: tap to start (you hear a sound), tap
   again to stop and send. Typing capitals with Right Shift does not trigger
   it, because only a quick tap on its own counts.

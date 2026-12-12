@@ -4,7 +4,7 @@
 //! a second with plain GDI. It never takes focus and clicks pass through it.
 //! It shows over windowed and borderless games, not over exclusive fullscreen.
 
-use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush, DeleteDC,
@@ -28,6 +28,18 @@ const TIMER_ID: usize = 1;
 
 static HWND_VAL: AtomicIsize = AtomicIsize::new(0);
 static LEVEL: AtomicU32 = AtomicU32::new(0);
+static ENABLED: AtomicBool = AtomicBool::new(true);
+
+pub fn set_enabled(on: bool) {
+    ENABLED.store(on, Ordering::Relaxed);
+    if !on {
+        show_raw(State::Hidden);
+    }
+}
+
+pub fn enabled() -> bool {
+    ENABLED.load(Ordering::Relaxed)
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum State {
@@ -59,6 +71,12 @@ pub fn set_level(level: f32) {
 
 /// Thread safe. Does nothing if the overlay is turned off.
 pub fn show(state: State) {
+    if enabled() || state == State::Hidden {
+        show_raw(state);
+    }
+}
+
+fn show_raw(state: State) {
     let hwnd = HWND_VAL.load(Ordering::Relaxed);
     if hwnd != 0 {
         unsafe { PostMessageW(hwnd as HWND, WM_OVERLAY, state as usize, 0) };
