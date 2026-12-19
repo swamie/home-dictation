@@ -34,8 +34,16 @@ static LEVEL: AtomicU32 = AtomicU32::new(0);
 static ENABLED: AtomicBool = AtomicBool::new(true);
 static TRANSCRIPT: AtomicBool = AtomicBool::new(true);
 
-/// Pieces of text that came back while talking, and when the last one did.
-static TEXT: Mutex<(Vec<String>, Option<Instant>)> = Mutex::new((Vec::new(), None));
+struct Live {
+    /// Finished pieces, oldest first.
+    pieces: Vec<String>,
+    /// When the newest piece arrived.
+    newest: Option<Instant>,
+    /// Rough draft of the piece still being spoken.
+    draft: String,
+}
+
+static TEXT: Mutex<Live> = Mutex::new(Live { pieces: Vec::new(), newest: None, draft: String::new() });
 
 pub fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::Relaxed);
@@ -56,12 +64,21 @@ pub fn transcript() -> bool {
 /// Adds a piece of live text. Thread safe.
 pub fn push_text(text: &str) {
     let mut t = TEXT.lock().unwrap();
-    t.0.push(text.to_string());
-    t.1 = Some(Instant::now());
+    t.pieces.push(crate::format::apply(text));
+    t.newest = Some(Instant::now());
+    t.draft.clear();
+}
+
+/// Replaces the draft of the piece still being spoken. Thread safe.
+pub fn set_draft(text: &str) {
+    TEXT.lock().unwrap().draft = crate::format::apply(text);
 }
 
 fn clear_text() {
-    *TEXT.lock().unwrap() = (Vec::new(), None);
+    let mut t = TEXT.lock().unwrap();
+    t.pieces.clear();
+    t.newest = None;
+    t.draft.clear();
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -256,8 +273,9 @@ unsafe fn render(hwnd: HWND) {
         let pill = Pill { phase, frame: ui.frame, bars: ui.bars };
         let text = TEXT.lock().unwrap();
         let panel = Panel {
-            pieces: &text.0,
-            newest_age: text.1.map(|t| t.elapsed().as_secs_f32()).unwrap_or(f32::MAX),
+            pieces: &text.pieces,
+            draft: &text.draft,
+            newest_age: text.newest.map(|t| t.elapsed().as_secs_f32()).unwrap_or(f32::MAX),
             working,
             frame: ui.frame,
         };

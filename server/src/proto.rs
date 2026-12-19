@@ -3,7 +3,7 @@
 use crate::segment;
 use std::io::Read;
 use std::net::TcpStream;
-use std::sync::mpsc::channel;
+use std::sync::mpsc::{channel, TryRecvError};
 use std::time::Instant;
 
 pub fn read_u32(r: &mut impl Read) -> std::io::Result<u32> {
@@ -27,16 +27,29 @@ enum Frame {
     Failed(String),
 }
 
+/// New audio needed before another draft, in seconds.
+const DRAFT_EVERY: f32 = 0.6;
+/// Unfinished pieces longer than this get no drafts, to keep the laptop
+/// from re-reading a long stretch over and over.
+const DRAFT_MAX_SECONDS: u32 = 10;
+
 /// Reads audio frames on a second thread and transcribes finished pieces on
 /// this one, so the network never waits on the model. Each finished piece's
 /// text goes to `on_piece` as soon as it is ready, the tail included.
 /// Returns the pieces' text joined with spaces, without filler removal.
+///
+/// With `on_draft`, whenever the model has caught up with the audio, the
+/// unfinished piece is also transcribed as a rough draft so words show up
+/// while the user is still mid-sentence. Drafts never delay real pieces:
+/// they only run when no audio is waiting, so a slow laptop just sends
+/// fewer of them.
 pub fn stream_pieces(
     stream: &mut TcpStream,
     rate: u32,
     max_seconds: u32,
     transcribe: &mut dyn FnMut(Vec<f32>) -> Result<String, String>,
     on_piece: &mut dyn FnMut(&str),
+    mut on_draft: Option<&mut dyn FnMut(&str)>,
 ) -> Result<String, String> {
     let mut reader = stream.try_clone().map_err(|e| e.to_string())?;
     let (tx, rx) = channel::<Frame>();
@@ -61,8 +74,29 @@ pub fn stream_pieces(
     let mut pending: Vec<f32> = Vec::new();
     let mut pieces: Vec<String> = Vec::new();
     let mut total = 0usize;
+    // Length of `pending` when the last draft was made.
+    let mut drafted = 0usize;
     loop {
-        match rx.recv().map_err(|_| "connection closed".to_string())? {
+        let frame = match rx.try_recv() {
+            Ok(f) => f,
+            Err(TryRecvError::Disconnected) => return Err("connection closed".into()),
+            Err(TryRecvError::Empty) => {
+                let fresh = pending.len().saturating_sub(drafted);
+                let due = pending.len() >= rate as usize / 2
+                    && pending.len() <= (rate * DRAFT_MAX_SECONDS) as usize
+                    && fresh >= (rate as f32 * DRAFT_EVERY) as usize;
+                if let (true, Some(draft)) = (due, on_draft.as_mut()) {
+                    drafted = pending.len();
+                    // A failed draft is not worth ending the recording for.
+                    if let Ok(text) = transcribe(pending.clone()) {
+                        draft(&text);
+                    }
+                    continue;
+                }
+                rx.recv().map_err(|_| "connection closed".to_string())?
+            }
+        };
+        match frame {
             Frame::Audio(chunk) => {
                 total += chunk.len();
                 if total > (rate * max_seconds) as usize {
@@ -71,6 +105,7 @@ pub fn stream_pieces(
                 pending.extend_from_slice(&chunk);
                 while let Some(cut) = segment::find_cut(&pending, rate) {
                     let piece: Vec<f32> = pending.drain(..cut).collect();
+                    drafted = drafted.saturating_sub(cut);
                     let t = Instant::now();
                     let secs = piece.len() as f32 / rate as f32;
                     let text = transcribe(piece)?;
@@ -145,7 +180,7 @@ mod tests {
             Ok(format!("[{}]", sizes.len()))
         };
         let mut seen = Vec::new();
-        let out = stream_pieces(&mut conn, rate, 120, &mut fake, &mut |t| seen.push(t.to_string()));
+        let out = stream_pieces(&mut conn, rate, 120, &mut fake, &mut |t| seen.push(t.to_string()), None);
         drop(client.join().unwrap());
         // Every piece was reported live, in order, before the final reply.
         if let Ok(text) = &out {
@@ -178,6 +213,31 @@ mod tests {
         assert_eq!(sizes.iter().sum::<usize>(), 160 * 4000, "samples lost");
         assert!(*sizes.last().unwrap() < rate as usize * 10, "tail too long: {sizes:?}");
         assert!(out.starts_with("[1] [2]"), "{out}");
+    }
+
+    #[test]
+    fn drafts_show_up_and_do_not_change_the_result() {
+        let rate = 16_000;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = std::thread::spawn(move || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            // 2 s of talking, sent in real time so the model keeps catching up.
+            for _ in 0..8 {
+                s.write_all(&frame(&[8000i16; 4000])).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
+            s.write_all(&0u32.to_le_bytes()).unwrap();
+            s
+        });
+        let (mut conn, _) = listener.accept().unwrap();
+        let mut fake = |audio: Vec<f32>| Ok(format!("{}ms", audio.len() / 16));
+        let mut drafts = Vec::new();
+        let mut on_draft = |t: &str| drafts.push(t.to_string());
+        let out = stream_pieces(&mut conn, rate, 120, &mut fake, &mut |_| {}, Some(&mut on_draft));
+        drop(client.join().unwrap());
+        assert_eq!(out.unwrap(), "2000ms");
+        assert!(!drafts.is_empty(), "no drafts");
     }
 
     #[test]

@@ -25,7 +25,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_RBUTTONUP, WNDCLASSW, WS_POPUP,
 };
 
-use crate::{app, overlay, sound};
+use crate::{app, format, overlay, sound};
 
 const WM_TRAY: u32 = WM_APP + 10;
 const WM_RECORDING: u32 = WM_APP + 11;
@@ -40,6 +40,8 @@ const CMD_LOG: usize = 7;
 const CMD_RESTART: usize = 8;
 const CMD_QUIT: usize = 9;
 const CMD_TRANSCRIPT: usize = 10;
+/// Formatting toggles use CMD_FORMAT + their index in format::KINDS.
+const CMD_FORMAT: usize = 100;
 
 static HWND_VAL: AtomicIsize = AtomicIsize::new(0);
 static ICON_IDLE: AtomicIsize = AtomicIsize::new(0);
@@ -174,6 +176,11 @@ unsafe fn show_menu(hwnd: HWND) {
     AppendMenuW(menu, MF_STRING | check(sound::enabled()), CMD_SOUNDS, wide("Play chimes").as_ptr());
     AppendMenuW(menu, MF_STRING | check(app::type_into_apps()), CMD_TYPE, wide("Type into apps (off: clipboard only)").as_ptr());
     AppendMenuW(menu, MF_POPUP, mode as usize, wide("Mode").as_ptr());
+    let fmt = CreatePopupMenu();
+    for (i, (kind, _, label)) in format::KINDS.iter().enumerate() {
+        AppendMenuW(fmt, MF_STRING | check(format::keeps(*kind)), CMD_FORMAT + i, wide(label).as_ptr());
+    }
+    AppendMenuW(menu, MF_POPUP, fmt as usize, wide("Formatting to keep").as_ptr());
     AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
     AppendMenuW(menu, MF_STRING, CMD_EDIT, wide("Edit all settings...").as_ptr());
     AppendMenuW(menu, MF_STRING, CMD_LOG, wide("Open log").as_ptr());
@@ -194,6 +201,10 @@ unsafe fn show_menu(hwnd: HWND) {
             let on = !overlay::enabled();
             overlay::set_enabled(on);
             app::save_setting("overlay", onoff(on));
+        }
+        c if (CMD_FORMAT..CMD_FORMAT + format::KINDS.len()).contains(&c) => {
+            format::toggle(format::KINDS[c - CMD_FORMAT].0);
+            app::save_setting("formatting", &format::config_value());
         }
         CMD_TRANSCRIPT => {
             let on = !overlay::transcript();

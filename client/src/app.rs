@@ -190,6 +190,7 @@ fn load_config() -> Config {
             "sounds" => cfg.sounds = on(value),
             "overlay" => cfg.overlay = on(value),
             "transcript" => cfg.transcript = on(value),
+            "formatting" => crate::format::set_from_config(value),
             "max_seconds" => cfg.max_seconds = value.parse().unwrap_or(120),
             _ => {}
         }
@@ -204,7 +205,7 @@ pub fn run() {
     }
     let cfg = load_config();
     log(&format!(
-        "started v{}: server={} hotkey={} mode={} output={} sounds={} overlay={} transcript={} clipboard_apps={:?}",
+        "started v{}: server={} hotkey={} mode={} output={} sounds={} overlay={} transcript={} formatting={} clipboard_apps={:?}",
         env!("CARGO_PKG_VERSION"),
         cfg.server,
         cfg.hotkey,
@@ -213,6 +214,7 @@ pub fn run() {
         cfg.sounds,
         cfg.overlay,
         cfg.transcript,
+        crate::format::config_value(),
         cfg.clipboard_apps,
     ));
     sound::set_enabled(cfg.sounds);
@@ -377,6 +379,7 @@ fn worker(rx: Receiver<Cmd>, cfg: Config) {
             }
             Ok(text) => {
                 log(&format!("got {} chars in {:.0?}", text.chars().count(), sent.elapsed()));
+                let text = crate::format::apply(&text);
                 if let Err(e) = deliver(&cfg.clipboard_apps, &text) {
                     fail(&format!("output: {e}"));
                 }
@@ -487,7 +490,7 @@ fn stream_clip(
     stream.set_nodelay(true)?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     stream.set_read_timeout(Some(reply_timeout))?;
-    stream.write_all(&header(b"DCT3", token, sample_rate)?)?;
+    stream.write_all(&header(b"DCT4", token, sample_rate)?)?;
 
     // Replies are read on their own thread so live pieces show up while
     // audio is still being sent.
@@ -496,6 +499,7 @@ fn stream_clip(
         loop {
             match read_message(&mut reader).map_err(|e| e.to_string())? {
                 (2, piece) => overlay::push_text(&piece),
+                (3, draft) => overlay::set_draft(&draft),
                 (0, text) => return Ok(text),
                 (_, err) => return Err(err),
             }
@@ -563,7 +567,8 @@ fn read_reply(stream: &mut TcpStream) -> Res<String> {
     }
 }
 
-/// One server message: status (0 final text, 1 error, 2 live piece) and text.
+/// One server message: status (0 final text, 1 error, 2 live piece, 3 draft
+/// of the unfinished piece) and text.
 fn read_message(stream: &mut TcpStream) -> Res<(u8, String)> {
     let mut head = [0u8; 5];
     stream.read_exact(&mut head)?;
