@@ -39,6 +39,7 @@ const CMD_EDIT: usize = 6;
 const CMD_LOG: usize = 7;
 const CMD_RESTART: usize = 8;
 const CMD_QUIT: usize = 9;
+const CMD_TRANSCRIPT: usize = 10;
 
 static HWND_VAL: AtomicIsize = AtomicIsize::new(0);
 static ICON_IDLE: AtomicIsize = AtomicIsize::new(0);
@@ -169,6 +170,7 @@ unsafe fn show_menu(hwnd: HWND) {
     AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, wide(&title).as_ptr());
     AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
     AppendMenuW(menu, MF_STRING | check(overlay::enabled()), CMD_OVERLAY, wide("Show speaking overlay").as_ptr());
+    AppendMenuW(menu, MF_STRING | check(overlay::transcript()), CMD_TRANSCRIPT, wide("Show live transcript").as_ptr());
     AppendMenuW(menu, MF_STRING | check(sound::enabled()), CMD_SOUNDS, wide("Play chimes").as_ptr());
     AppendMenuW(menu, MF_STRING | check(app::type_into_apps()), CMD_TYPE, wide("Type into apps (off: clipboard only)").as_ptr());
     AppendMenuW(menu, MF_POPUP, mode as usize, wide("Mode").as_ptr());
@@ -192,6 +194,11 @@ unsafe fn show_menu(hwnd: HWND) {
             let on = !overlay::enabled();
             overlay::set_enabled(on);
             app::save_setting("overlay", onoff(on));
+        }
+        CMD_TRANSCRIPT => {
+            let on = !overlay::transcript();
+            overlay::set_transcript(on);
+            app::save_setting("transcript", onoff(on));
         }
         CMD_SOUNDS => {
             let on = !sound::enabled();

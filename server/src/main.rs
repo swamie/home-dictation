@@ -15,7 +15,9 @@
 //!   one-shot:  "DCT1" | u8 token_len | token | u32 sample_rate | u32 n_samples | i16 mono samples
 //!   streaming: "DCT2" | u8 token_len | token | u32 sample_rate
 //!              then frames of u32 n_samples | i16 mono samples, ended by a frame with n = 0
-//!   response:  u8 status (0 ok, 1 error) | u32 len | utf8 text
+//!   live:      "DCT3", same as DCT2, but each piece's text is also sent back
+//!              as soon as it is transcribed, as a message with status 2
+//!   response:  u8 status (0 ok, 1 error, 2 live piece) | u32 len | utf8 text
 //!
 //! Streaming lets long recordings be transcribed in pieces while the user is
 //! still talking, so only the last few seconds are left when they stop.
@@ -126,9 +128,10 @@ fn handle(stream: &mut TcpStream, model: &mut ParakeetTDT, token: &str) -> Res<S
 
     let mut magic = [0u8; 4];
     stream.read_exact(&mut magic)?;
-    let streaming = match &magic {
-        b"DCT1" => false,
-        b"DCT2" => true,
+    let (streaming, live) = match &magic {
+        b"DCT1" => (false, false),
+        b"DCT2" => (true, false),
+        b"DCT3" => (true, true),
         _ => return Err("bad magic".into()),
     };
 
@@ -145,7 +148,7 @@ fn handle(stream: &mut TcpStream, model: &mut ParakeetTDT, token: &str) -> Res<S
         return Err(format!("unsupported sample rate {sample_rate}").into());
     }
     if streaming {
-        return handle_stream(stream, model, sample_rate);
+        return handle_stream(stream, model, sample_rate, live);
     }
 
     let n_samples = read_u32(stream)?;
@@ -165,9 +168,19 @@ fn read_samples(stream: &mut TcpStream, n: usize) -> std::io::Result<Vec<f32>> {
     proto::read_samples(stream, n)
 }
 
-fn handle_stream(stream: &mut TcpStream, model: &mut ParakeetTDT, rate: u32) -> Res<String> {
+fn handle_stream(stream: &mut TcpStream, model: &mut ParakeetTDT, rate: u32, live: bool) -> Res<String> {
+    let mut writer = stream.try_clone()?;
     let mut run = |audio: Vec<f32>| transcribe(model, audio, rate).map_err(|e| e.to_string());
-    let text = proto::stream_pieces(stream, rate, MAX_SECONDS, &mut run)?;
+    let mut on_piece = |text: &str| {
+        if live {
+            let clean = filter::strip_fillers(text);
+            if !clean.is_empty() {
+                // A failed write shows up as an error on the final reply.
+                let _ = send_reply(&mut writer, 2, &clean);
+            }
+        }
+    };
+    let text = proto::stream_pieces(stream, rate, MAX_SECONDS, &mut run, &mut on_piece)?;
     Ok(filter::strip_fillers(&text))
 }
 

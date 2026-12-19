@@ -28,13 +28,15 @@ enum Frame {
 }
 
 /// Reads audio frames on a second thread and transcribes finished pieces on
-/// this one, so the network never waits on the model. Returns the pieces'
-/// text joined with spaces, without filler removal.
+/// this one, so the network never waits on the model. Each finished piece's
+/// text goes to `on_piece` as soon as it is ready, the tail included.
+/// Returns the pieces' text joined with spaces, without filler removal.
 pub fn stream_pieces(
     stream: &mut TcpStream,
     rate: u32,
     max_seconds: u32,
     transcribe: &mut dyn FnMut(Vec<f32>) -> Result<String, String>,
+    on_piece: &mut dyn FnMut(&str),
 ) -> Result<String, String> {
     let mut reader = stream.try_clone().map_err(|e| e.to_string())?;
     let (tx, rx) = channel::<Frame>();
@@ -72,8 +74,16 @@ pub fn stream_pieces(
                     let t = Instant::now();
                     let secs = piece.len() as f32 / rate as f32;
                     let text = transcribe(piece)?;
-                    eprintln!("  piece {}: {secs:.1}s in {:.0?}", pieces.len() + 1, t.elapsed());
+                    eprintln!(
+                        "  piece {}: {secs:.1}s in {:.0?}, {:.1?} behind live",
+                        pieces.len() + 1,
+                        t.elapsed(),
+                        // Audio still waiting: if this keeps growing the laptop
+                        // cannot keep up and the wait after stopping grows too.
+                        std::time::Duration::from_secs_f32(pending.len() as f32 / rate as f32),
+                    );
                     if !text.is_empty() {
+                        on_piece(&text);
                         pieces.push(text);
                     }
                 }
@@ -89,6 +99,7 @@ pub fn stream_pieces(
     let tail_secs = pending.len() as f32 / rate as f32;
     let text = transcribe(pending)?;
     if !text.is_empty() {
+        on_piece(&text);
         pieces.push(text);
     }
     eprintln!(
@@ -133,8 +144,13 @@ mod tests {
             sizes.push(audio.len());
             Ok(format!("[{}]", sizes.len()))
         };
-        let out = stream_pieces(&mut conn, rate, 120, &mut fake);
+        let mut seen = Vec::new();
+        let out = stream_pieces(&mut conn, rate, 120, &mut fake, &mut |t| seen.push(t.to_string()));
         drop(client.join().unwrap());
+        // Every piece was reported live, in order, before the final reply.
+        if let Ok(text) = &out {
+            assert_eq!(seen.join(" "), *text);
+        }
         (out, sizes)
     }
 
