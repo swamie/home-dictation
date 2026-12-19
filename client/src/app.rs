@@ -1,6 +1,6 @@
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample};
-use enigo::{Enigo, Keyboard, Settings};
+use enigo::{Direction, Enigo, Key, Keyboard, Settings};
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use std::error::Error;
@@ -39,6 +39,7 @@ struct Config {
     clipboard_default: bool,
     sounds: bool,
     overlay: bool,
+    transcript: bool,
     clipboard_apps: Vec<String>,
     max_seconds: u32,
 }
@@ -161,6 +162,7 @@ fn load_config() -> Config {
         clipboard_default: false,
         sounds: true,
         overlay: true,
+        transcript: true,
         clipboard_apps: vec![],
         max_seconds: 120,
     };
@@ -187,6 +189,7 @@ fn load_config() -> Config {
             }
             "sounds" => cfg.sounds = on(value),
             "overlay" => cfg.overlay = on(value),
+            "transcript" => cfg.transcript = on(value),
             "max_seconds" => cfg.max_seconds = value.parse().unwrap_or(120),
             _ => {}
         }
@@ -201,7 +204,7 @@ pub fn run() {
     }
     let cfg = load_config();
     log(&format!(
-        "started v{}: server={} hotkey={} mode={} output={} sounds={} overlay={} clipboard_apps={:?}",
+        "started v{}: server={} hotkey={} mode={} output={} sounds={} overlay={} transcript={} clipboard_apps={:?}",
         env!("CARGO_PKG_VERSION"),
         cfg.server,
         cfg.hotkey,
@@ -209,12 +212,14 @@ pub fn run() {
         if cfg.clipboard_default { "clipboard" } else { "type" },
         cfg.sounds,
         cfg.overlay,
+        cfg.transcript,
         cfg.clipboard_apps,
     ));
     sound::set_enabled(cfg.sounds);
     set_type_into_apps(!cfg.clipboard_default);
     // Always created so the tray can turn it on later. Hidden costs nothing.
     overlay::set_enabled(cfg.overlay);
+    overlay::set_transcript(cfg.transcript);
     if let Err(e) = overlay::create() {
         log(&format!("overlay unavailable: {e}"));
     }
@@ -445,8 +450,11 @@ fn start_recording(cfg: &Config) -> Res<Recording> {
 
     let (stop, stop_rx) = channel::<()>();
     let (server, token, buf) = (cfg.server.clone(), cfg.token.clone(), samples.clone());
+    // No reply can take longer than the longest recording plus transcription.
+    let reply_timeout = Duration::from_secs(max_seconds as u64 + 60);
     let streamer = std::thread::spawn(move || {
-        stream_clip(&server, &token, sample_rate, &buf, stop_rx).map_err(|e| e.to_string())
+        stream_clip(&server, &token, sample_rate, &buf, stop_rx, reply_timeout)
+            .map_err(|e| e.to_string())
     });
     Ok(Recording { stream, samples, sample_rate, stop, streamer })
 }
@@ -464,7 +472,8 @@ fn header(magic: &[u8; 4], token: &str, sample_rate: u32) -> Res<Vec<u8>> {
 }
 
 /// Sends audio to the server every 250 ms while recording, so it can
-/// transcribe long clips in pieces as they arrive. Runs only while
+/// transcribe the clip in pieces at each pause. Each piece's text comes
+/// straight back and goes to the live transcript. Runs only while
 /// recording. Returns the full text once the user stops.
 fn stream_clip(
     server: &str,
@@ -472,12 +481,26 @@ fn stream_clip(
     sample_rate: u32,
     samples: &Mutex<Vec<i16>>,
     stop: Receiver<()>,
+    reply_timeout: Duration,
 ) -> Res<String> {
     let mut stream = connect_to(server)?;
     stream.set_nodelay(true)?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-    stream.set_read_timeout(Some(Duration::from_secs(60)))?;
-    stream.write_all(&header(b"DCT2", token, sample_rate)?)?;
+    stream.set_read_timeout(Some(reply_timeout))?;
+    stream.write_all(&header(b"DCT3", token, sample_rate)?)?;
+
+    // Replies are read on their own thread so live pieces show up while
+    // audio is still being sent.
+    let mut reader = stream.try_clone()?;
+    let replies = std::thread::spawn(move || -> Result<String, String> {
+        loop {
+            match read_message(&mut reader).map_err(|e| e.to_string())? {
+                (2, piece) => overlay::push_text(&piece),
+                (0, text) => return Ok(text),
+                (_, err) => return Err(err),
+            }
+        }
+    });
 
     let mut sent = 0usize;
     loop {
@@ -500,7 +523,7 @@ fn stream_clip(
             break;
         }
     }
-    read_reply(&mut stream)
+    Ok(replies.join().map_err(|_| "reply reader crashed")??)
 }
 
 fn connect(cfg: &Config) -> Res<TcpStream> {
@@ -534,6 +557,14 @@ fn request(cfg: &Config, sample_rate: u32, samples: &[i16]) -> Res<String> {
 }
 
 fn read_reply(stream: &mut TcpStream) -> Res<String> {
+    match read_message(stream)? {
+        (0, text) => Ok(text),
+        (_, err) => Err(err.into()),
+    }
+}
+
+/// One server message: status (0 final text, 1 error, 2 live piece) and text.
+fn read_message(stream: &mut TcpStream) -> Res<(u8, String)> {
     let mut head = [0u8; 5];
     stream.read_exact(&mut head)?;
     let len = u32::from_le_bytes([head[1], head[2], head[3], head[4]]) as usize;
@@ -542,11 +573,7 @@ fn read_reply(stream: &mut TcpStream) -> Res<String> {
     }
     let mut body = vec![0u8; len];
     stream.read_exact(&mut body)?;
-    let text = String::from_utf8(body)?;
-    if head[0] != 0 {
-        return Err(text.into());
-    }
-    Ok(text)
+    Ok((head[0], String::from_utf8(body)?))
 }
 
 fn deliver(clipboard_apps: &[String], text: &str) -> Res<()> {
@@ -571,9 +598,18 @@ fn deliver(clipboard_apps: &[String], text: &str) -> Res<()> {
         }
         log(&format!("copied to clipboard (focused: {:?})", app));
         sound::play(Chime::Ready);
+    } else if copied {
+        // Paste instead of typing key by key, so long text lands all at
+        // once instead of trickling in. Right Shift is already up by now.
+        let mut enigo = Enigo::new(&Settings::default())?;
+        enigo.key(Key::Control, Direction::Press)?;
+        let pasted = enigo.key(Key::V, Direction::Click);
+        enigo.key(Key::Control, Direction::Release)?;
+        pasted?;
+        log(&format!("pasted into {app}"));
     } else {
         Enigo::new(&Settings::default())?.text(text)?;
-        log(&format!("typed into {app} and copied"));
+        log(&format!("typed into {app} (clipboard failed)"));
     }
     Ok(())
 }

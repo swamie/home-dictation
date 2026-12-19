@@ -15,6 +15,7 @@ mod overlay;
 mod rawkey;
 #[cfg(windows)]
 mod sound;
+mod theme;
 #[cfg(windows)]
 mod tray;
 

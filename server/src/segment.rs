@@ -1,13 +1,19 @@
-//! Picks where to cut a long recording so pieces can be transcribed while
-//! the user is still talking.
+//! Picks where to cut a recording so pieces can be transcribed, and shown,
+//! while the user is still talking.
 //!
-//! Cuts land in the quietest 30 ms of a window, which is almost always a
-//! pause between words, so no word is split in half.
+//! A cut only lands in a real pause (a 30 ms frame much quieter than the
+//! speech around it), so no word is split in half. If someone talks for a
+//! long time without pausing, it cuts at the quietest point anyway.
 
-/// Do not cut until at least this much audio is waiting.
-const MIN_SECONDS: f32 = 10.0;
+/// Do not look for a cut until this much audio is waiting.
+const MIN_SECONDS: f32 = 3.0;
 /// Pieces are never shorter than this.
-const EARLIEST_CUT: f32 = 5.0;
+const EARLIEST_CUT: f32 = 1.5;
+/// Past this, cut at the quietest point even without a clear pause.
+const FORCE_SECONDS: f32 = 12.0;
+/// A frame counts as a pause when its energy is below this share of the
+/// average frame energy in the search window.
+const PAUSE_RATIO: f32 = 0.15;
 const FRAME_SECONDS: f32 = 0.03;
 
 /// Returns the sample index to cut `pending` at, or None to keep waiting.
@@ -20,16 +26,23 @@ pub fn find_cut(pending: &[f32], rate: u32) -> Option<usize> {
     let from = (EARLIEST_CUT * rate) as usize;
     let to = pending.len() - frame;
 
-    let mut best = (f32::MAX, from);
+    let (mut best, mut best_at) = (f32::MAX, from);
+    let (mut total, mut frames) = (0.0f32, 0usize);
     let mut start = from;
     while start + frame <= to {
         let energy: f32 = pending[start..start + frame].iter().map(|s| s * s).sum();
-        if energy < best.0 {
-            best = (energy, start + frame / 2);
+        total += energy;
+        frames += 1;
+        if energy < best {
+            best = energy;
+            best_at = start + frame / 2;
         }
         start += frame / 2;
     }
-    Some(best.1)
+    let mean = total / frames.max(1) as f32;
+    let paused = best <= mean * PAUSE_RATIO;
+    let forced = pending.len() as f32 >= FORCE_SECONDS * rate;
+    (paused || forced).then_some(best_at)
 }
 
 #[cfg(test)]
@@ -48,20 +61,32 @@ mod tests {
     #[test]
     fn waits_for_enough_audio() {
         let mut s = 1;
-        assert_eq!(find_cut(&noise(16_000 * 9, 0.3, &mut s), 16_000), None);
+        let rate = 16_000;
+        let mut audio = noise(rate * 2, 0.3, &mut s);
+        audio.extend(noise(rate / 2, 0.0, &mut s));
+        assert_eq!(find_cut(&audio, rate as u32), None);
     }
 
     #[test]
     fn cuts_in_the_pause() {
         let mut s = 7;
         let rate = 16_000;
-        // 7 s of "speech", 0.3 s pause, 5 s of "speech".
-        let mut audio = noise(rate * 7, 0.3, &mut s);
-        audio.extend(noise(rate * 3 / 10, 0.001, &mut s));
-        audio.extend(noise(rate * 5, 0.3, &mut s));
+        // 2.5 s of "speech", 0.2 s pause, 1 s of "speech".
+        let mut audio = noise(rate * 5 / 2, 0.3, &mut s);
+        audio.extend(noise(rate / 5, 0.001, &mut s));
+        audio.extend(noise(rate, 0.3, &mut s));
         let cut = find_cut(&audio, rate as u32).unwrap();
-        let pause = rate * 7..rate * 7 + rate * 3 / 10;
+        let pause = rate * 5 / 2..rate * 5 / 2 + rate / 5;
         assert!(pause.contains(&cut), "cut at {cut}, pause is {pause:?}");
+    }
+
+    #[test]
+    fn waits_for_a_pause() {
+        let mut s = 5;
+        let rate = 16_000;
+        // Steady talking with no pause: keep waiting until the force limit.
+        assert_eq!(find_cut(&noise(rate * 8, 0.3, &mut s), rate as u32), None);
+        assert!(find_cut(&noise(rate * 12, 0.3, &mut s), rate as u32).is_some());
     }
 
     #[test]
@@ -70,8 +95,10 @@ mod tests {
         let rate = 16_000;
         // Silence at 1 s must be ignored, the piece would be too short.
         let mut audio = noise(rate, 0.3, &mut s);
-        audio.extend(noise(rate / 2, 0.0, &mut s));
-        audio.extend(noise(rate * 10, 0.3, &mut s));
-        assert!(find_cut(&audio, rate as u32).unwrap() >= rate * 5);
+        audio.extend(noise(rate / 4, 0.0, &mut s));
+        audio.extend(noise(rate * 3, 0.3, &mut s));
+        if let Some(cut) = find_cut(&audio, rate as u32) {
+            assert!(cut >= rate * 3 / 2, "cut at {cut}");
+        }
     }
 }

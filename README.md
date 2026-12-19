@@ -84,11 +84,12 @@ To start it with Windows, put a shortcut to the exe in `shell:startup`.
 
 - A microphone icon sits in the system tray and turns red while recording.
   Click it for settings: overlay, chimes, typing or clipboard only, toggle or
-  hold, edit all settings, open the log, restart, quit. Changes are saved to
+  hold, live transcript, edit all settings, open the log, restart, quit. Changes are saved to
   `dictation.conf`.
-- Audio streams to the laptop while you talk. Long dictations are
-  transcribed in pieces at natural pauses, so when you stop only the last
-  few seconds are left to process.
+- Audio streams to the laptop while you talk. It is transcribed in pieces
+  at each natural pause (every few seconds), and each piece's text comes
+  straight back to the live transcript panel above the pill. When you stop,
+  only the last few seconds are left to process.
 - Default is Right Shift as a toggle: tap to start (you hear a sound), tap
   again to stop and send. Typing capitals with Right Shift does not trigger
   it, because only a quick tap on its own counts.
@@ -98,11 +99,12 @@ To start it with Windows, put a shortcut to the exe in `shell:startup`.
   screen (turn either off with `sounds` and `overlay`). Tap again: the pill
   shows three dots while the laptop transcribes.
 - The text is always copied to the clipboard.
-- Normal apps: the text is also typed in.
+- Normal apps: the text is also pasted in (Ctrl+V), all at once.
 - Apps listed in `clipboard_apps` (Overwatch and Albion by default): copy
   only. A short chime means it is ready, then press Ctrl+V in chat yourself.
   No keystrokes are injected into those games.
-- The pill shows over windowed and borderless games, not exclusive fullscreen.
+- The pill and transcript show over windowed and borderless games, not
+  exclusive fullscreen. Turn the transcript off with `transcript = off`.
 - If the focused app cannot be identified, it also falls back to clipboard.
 - Taps under 0.35 seconds and silent clips return nothing.
 - Fillers removed: um, uh, er, ah, hmm, mm, and a comma bounded "you know".
