@@ -3,6 +3,8 @@
 //!
 //!   cargo run -p dictation-client --example preview -- <font.ttf> <out_dir> [scale]
 
+#[path = "../src/format.rs"]
+mod format;
 #[path = "../src/theme.rs"]
 mod theme;
 
@@ -37,13 +39,21 @@ fn main() {
     .collect();
 
     let frames: [(&str, Option<&Pill>, Option<Panel>); 4] = [
-        ("1-listening-empty", Some(&listening), Some(Panel { pieces: &[], newest_age: 9.0, working: false, frame: 25 })),
-        ("2-listening-text", Some(&listening), Some(Panel { pieces: &pieces[..2], newest_age: 0.15, working: false, frame: 0 })),
-        ("3-working-text", Some(&working), Some(Panel { pieces: &pieces, newest_age: 9.0, working: true, frame: 0 })),
+        ("1-listening-empty", Some(&listening), Some(Panel { draft: "", pieces: &[], newest_age: 9.0, working: false, frame: 25 })),
+        ("2-listening-text", Some(&listening), Some(Panel { draft: "but there are two", pieces: &pieces[..2], newest_age: 0.15, working: false, frame: 0 })),
+        ("3-working-text", Some(&working), Some(Panel { draft: "", pieces: &pieces, newest_age: 9.0, working: true, frame: 0 })),
         ("4-pill-only", Some(&listening), None),
     ];
     for (name, pill, panel) in frames {
         theme::draw(&mut c, scale, Some(&fonts), pill, panel.as_ref());
         save(&c, &out.join(format!("{name}.png")));
     }
+
+    // The same words with only commas kept.
+    format::set_from_config("commas");
+    let plain: Vec<String> = pieces[..2].iter().map(|p| format::apply(p)).collect();
+    let draft = format::apply("But there are two");
+    let panel = Panel { draft: &draft, pieces: &plain, newest_age: 0.15, working: false, frame: 0 };
+    theme::draw(&mut c, scale, Some(&fonts), Some(&listening), Some(&panel));
+    save(&c, &out.join("5-commas-only.png"));
 }

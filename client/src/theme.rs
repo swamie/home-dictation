@@ -23,6 +23,7 @@ const BG_ALPHA: f32 = 235.0 / 255.0;
 const FG: Rgb = rgb(235, 235, 240);
 const OLD_TEXT: Rgb = rgb(165, 165, 176);
 const DIM: Rgb = rgb(120, 120, 130);
+const DRAFT_TEXT: Rgb = rgb(125, 125, 138);
 const RED: Rgb = rgb(239, 68, 68);
 
 /// Pill size in unscaled pixels. Same as the original GDI pill.
@@ -135,6 +136,8 @@ pub struct Pill {
 pub struct Panel<'a> {
     /// Text of each piece transcribed so far, oldest first.
     pub pieces: &'a [String],
+    /// Rough draft of what is being said right now. May still change.
+    pub draft: &'a str,
     /// Seconds since the newest piece arrived.
     pub newest_age: f32,
     pub working: bool,
@@ -200,13 +203,17 @@ fn draw_panel(c: &mut Canvas, s: f32, font: &FontArc, bottom: f32, p: &Panel) {
     let size = FONT_PX * s;
     let max_w = (PANEL_W - PANEL_PAD * 2.0) * s;
 
-    // Words tagged with whether they belong to the newest piece.
+    // Each word tagged with how it is drawn.
     let newest = p.pieces.len().saturating_sub(1);
-    let words: Vec<(&str, bool)> = p
+    let words: Vec<(&str, Ink)> = p
         .pieces
         .iter()
         .enumerate()
-        .flat_map(|(i, piece)| piece.split_whitespace().map(move |w| (w, i == newest)))
+        .flat_map(|(i, piece)| {
+            let ink = if i == newest { Ink::New } else { Ink::Old };
+            piece.split_whitespace().map(move |w| (w, ink))
+        })
+        .chain(p.draft.split_whitespace().map(|w| (w, Ink::Draft)))
         .collect();
 
     let mut lines = wrap(font, size, &words, max_w);
@@ -235,11 +242,25 @@ fn draw_panel(c: &mut Canvas, s: f32, font: &FontArc, bottom: f32, p: &Panel) {
         // The top line dims when older lines have scrolled off above it.
         let alpha = if i == 0 && hidden > 0 { 0.5 } else { 1.0 };
         let mut x = x0;
-        for &(word, is_new) in line {
-            let color = if is_new { mix(OLD_TEXT, FG, fade) } else { OLD_TEXT };
+        for &(word, ink) in line {
+            let color = match ink {
+                Ink::Old => OLD_TEXT,
+                Ink::New => mix(OLD_TEXT, FG, fade),
+                Ink::Draft => DRAFT_TEXT,
+            };
             x += draw_text(c, font, size, (x, line_y(i)), word, color, alpha) + space;
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum Ink {
+    /// Older finished text.
+    Old,
+    /// The newest finished piece, fading in.
+    New,
+    /// Still being spoken, may change.
+    Draft,
 }
 
 fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
@@ -262,19 +283,19 @@ fn text_width(font: &FontArc, size: f32, text: &str) -> f32 {
 }
 
 /// Greedy word wrap. A word wider than a whole line gets a line of its own.
-fn wrap<'a>(font: &FontArc, size: f32, words: &[(&'a str, bool)], max_w: f32) -> Vec<Vec<(&'a str, bool)>> {
+fn wrap<'a>(font: &FontArc, size: f32, words: &[(&'a str, Ink)], max_w: f32) -> Vec<Vec<(&'a str, Ink)>> {
     let space = text_width(font, size, " ");
-    let mut lines: Vec<Vec<(&str, bool)>> = Vec::new();
+    let mut lines: Vec<Vec<(&str, Ink)>> = Vec::new();
     let mut width = 0.0;
-    for &(word, new) in words {
+    for &(word, ink) in words {
         let w = text_width(font, size, word);
         match lines.last_mut() {
             Some(line) if width + space + w <= max_w => {
-                line.push((word, new));
+                line.push((word, ink));
                 width += space + w;
             }
             _ => {
-                lines.push(vec![(word, new)]);
+                lines.push(vec![(word, ink)]);
                 width = w;
             }
         }

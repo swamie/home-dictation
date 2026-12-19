@@ -84,7 +84,7 @@ To start it with Windows, put a shortcut to the exe in `shell:startup`.
 
 - A microphone icon sits in the system tray and turns red while recording.
   Click it for settings: overlay, chimes, typing or clipboard only, toggle or
-  hold, live transcript, edit all settings, open the log, restart, quit. Changes are saved to
+  hold, live transcript, formatting, edit all settings, open the log, restart, quit. Changes are saved to
   `dictation.conf`.
 - Audio streams to the laptop while you talk. It is transcribed in pieces
   at each natural pause (every few seconds), and each piece's text comes
@@ -107,6 +107,14 @@ To start it with Windows, put a shortcut to the exe in `shell:startup`.
   exclusive fullscreen. Turn the transcript off with `transcript = off`.
 - If the focused app cannot be identified, it also falls back to clipboard.
 - Taps under 0.35 seconds and silent clips return nothing.
+- While you talk, the laptop also sends a rough draft of the sentence you
+  are in the middle of (shown in grey). It firms up at each pause. Drafts
+  only run when the laptop has caught up, so they never slow the real text,
+  and they cost the gaming PC nothing.
+- Formatting: capitals, full stops, commas, question marks, exclamation
+  marks, apostrophes and other symbols can each be kept or stripped, from
+  the tray menu or `formatting = commas` (keep only commas) in
+  `dictation.conf`. Numbers like 3.5 and 1,000 are left alone.
 - Fillers removed: um, uh, er, ah, hmm, mm, and a comma bounded "you know".
   "like" is never removed.
 
